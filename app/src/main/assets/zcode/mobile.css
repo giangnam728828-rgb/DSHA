@@ -1,0 +1,414 @@
+/*
+ * ZCode 3.17.1 手机端布局适配（只在 html.dsha-zc-phone 下生效）。
+ *
+ * 选择器优先使用 ZCode 页面自己的 data-testid / data-* 稳定属性；不依赖 CSS Modules
+ * 哈希类名，也不用 nth-child 作为关键判据。桌面、平板和横屏大窗口不走这里。
+ */
+
+html.dsha-zc-phone {
+  --dsha-zc-topbar-h: 52px;
+  --dsha-zc-drawer-w: min(86vw, 340px);
+  height: 100%;
+  overflow-x: hidden;
+}
+
+html.dsha-zc-phone body {
+  overflow-x: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html.dsha-zc-phone #root,
+html.dsha-zc-phone [data-dsha-zc-root] {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+html.dsha-zc-phone.dsha-zc-chat [data-dsha-zc-shell] {
+  padding-top: var(--dsha-zc-topbar-h) !important;
+  box-sizing: border-box !important;
+  height: 100dvh !important;
+}
+
+html.dsha-zc-phone [data-dsha-zc-pane] {
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+}
+
+html.dsha-zc-phone [data-testid="conversation-column"],
+html.dsha-zc-phone [data-testid="conversation"],
+html.dsha-zc-phone [data-testid="v4-session-pane-workspace-main"] {
+  min-width: 0 !important;
+}
+
+/*
+ * 顶栏：移动端自己画一条 52px 的紧凑栏。页面原有 workspace-header 与左上角
+ * 悬浮层在手机上隐藏；模型入口通过隐藏的 chat-model-select-trigger 触发，
+ * 功能不丢失，只是换成拇指可达的位置。
+ */
+#dsha-zc-topbar {
+  position: fixed;
+  z-index: 40;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--dsha-zc-topbar-h);
+  display: none;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  background: var(--color-background-win-alt, #161616);
+  color: var(--color-foreground, #e8e8e8);
+  border-bottom: 1px solid var(--color-border, rgba(255, 255, 255, 0.08));
+  font-family: inherit;
+}
+
+html.dsha-zc-phone.dsha-zc-chat #dsha-zc-topbar {
+  display: flex;
+}
+
+#dsha-zc-topbar button {
+  all: unset;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 12px;
+  color: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+#dsha-zc-topbar button:active {
+  background: var(--color-surface, rgba(255, 255, 255, 0.08));
+}
+
+#dsha-zc-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  padding: 0 2px;
+  line-height: 1.15;
+  overflow: hidden;
+}
+
+#dsha-zc-brand {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-foreground-subtle, #9a9a9a);
+}
+
+#dsha-zc-session {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#dsha-zc-model {
+  width: auto !important;
+  max-width: 42vw;
+  padding: 0 8px !important;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--color-foreground-subtle, #b5b5b5);
+}
+
+#dsha-zc-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * 会话侧栏：从桌面常驻栏变成左侧抽屉。抽屉宿主是 aside[data-testid=sidebar]
+ * 的直接父级（JS 打标），保持页面自己的会话列表、搜索、置顶、归档、删除能力。
+ */
+html.dsha-zc-phone [data-dsha-zc-sidebar-host] {
+  position: absolute !important;
+  left: 0 !important;
+  top: 0 !important;
+  bottom: 0 !important;
+  width: var(--dsha-zc-drawer-w) !important;
+  max-width: none !important;
+  height: 100% !important;
+  z-index: 45 !important;
+  display: block !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  transform: translateX(-104%) !important;
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+  background: var(--color-background-win-alt, #161616) !important;
+  border-right: 1px solid var(--color-border, rgba(255, 255, 255, 0.08)) !important;
+  box-shadow: 18px 0 48px rgba(0, 0, 0, 0.5) !important;
+}
+
+html.dsha-zc-phone.dsha-zc-drawer-open [data-dsha-zc-sidebar-host] {
+  transform: translateX(0) !important;
+}
+
+html.dsha-zc-phone [data-dsha-zc-sidebar-host] > aside {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+html.dsha-zc-phone [data-testid="resizable-handle"] {
+  display: none !important;
+}
+
+#dsha-zc-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  display: none;
+  background: rgba(0, 0, 0, 0.5);
+  /* 只做视觉遮罩；点击"外面关闭"由脚本按坐标判定，避免被页面自己的层挡住。 */
+  pointer-events: none;
+  touch-action: none;
+}
+
+html.dsha-zc-drawer-open #dsha-zc-scrim {
+  display: block;
+}
+
+html.dsha-zc-drawer-open body {
+  overflow: hidden !important;
+}
+
+html.dsha-zc-phone [class*="topoverlayer"] {
+  display: none !important;
+}
+
+html.dsha-zc-phone [data-testid="workspace-header"] {
+  display: none !important;
+}
+
+html.dsha-zc-phone [data-testid="conversation"] > div > section {
+  border-radius: 0 !important;
+  border-left: 0 !important;
+  border-right: 0 !important;
+}
+
+/*
+ * 消息区：去掉桌面端为宽屏预留的大边距，正文吃满宽度。消息行本身仍由
+ * ZCode 的虚拟列表管理高度，这里只改横向约束，避免破坏滚动锚点。
+ */
+html.dsha-zc-phone [data-testid="v4-timeline"] {
+  padding-left: 8px !important;
+  padding-right: 8px !important;
+  scroll-padding-bottom: 12px;
+}
+
+html.dsha-zc-phone [data-v4-timeline-content-column] {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+}
+
+html.dsha-zc-phone [data-testid^="v4-row"] {
+  padding-left: 2px !important;
+  padding-right: 2px !important;
+}
+
+html.dsha-zc-phone [data-conversation-selectable] {
+  width: 100% !important;
+  max-width: 100% !important;
+}
+
+html.dsha-zc-phone [data-conversation-selectable] p,
+html.dsha-zc-phone [data-conversation-selectable] li,
+html.dsha-zc-phone [data-conversation-selectable] h1,
+html.dsha-zc-phone [data-conversation-selectable] h2,
+html.dsha-zc-phone [data-conversation-selectable] h3 {
+  overflow-wrap: anywhere;
+}
+
+html.dsha-zc-phone [class*="group/user-row"] > div {
+  max-width: 90% !important;
+}
+
+html.dsha-zc-phone [data-conversation-selectable] pre,
+html.dsha-zc-phone [data-testid="chat-tool-call-block"] pre {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+html.dsha-zc-phone [data-conversation-selectable] img,
+html.dsha-zc-phone [data-conversation-selectable] video,
+html.dsha-zc-phone [data-testid="chat-tool-call-block"] img {
+  max-width: 100% !important;
+  height: auto !important;
+}
+
+html.dsha-zc-phone [data-testid="chat-tool-call-block"] {
+  width: 100% !important;
+  max-width: 100% !important;
+}
+
+/*
+ * 工具调用：默认仍是一行摘要，展开后内容区限高内滚。这里不改展开/收起逻辑，
+ * 也不隐藏执行结果；只把触摸目标和长内容处理成手机可用的形态。
+ */
+html.dsha-zc-phone [data-testid="chat-tool-call-block"] [data-testid^="tool-summary-trigger"] {
+  min-height: 40px !important;
+  width: 100% !important;
+  flex-wrap: wrap !important;
+  align-content: center;
+  row-gap: 2px;
+}
+
+html.dsha-zc-phone [data-testid="chat-tool-call-block"] .tool-summary-content {
+  min-width: 0 !important;
+  flex: 1 1 60% !important;
+}
+
+html.dsha-zc-phone [data-testid="chat-tool-call-block"] .tool-summary-kind-label {
+  font-size: 11px !important;
+}
+
+html.dsha-zc-phone [data-testid="chat-tool-call-block"] [class*="rounded-xl"][class*="bg-surface"] {
+  max-height: 46vh !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+/*
+ * 输入区：保持页面自己的发送/停止/排队状态机，只把底座改成贴底、圆角、
+ * 拇指可达的高度。键盘由原生 WindowInsetsCompat 收缩 WebView，网页不再
+ * 叠加键盘高度，避免两层重复补偿。
+ */
+html.dsha-zc-phone [data-testid="conversation-bottom-dock-transition"] {
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
+html.dsha-zc-phone [data-testid="v4-composer"] {
+  padding: 6px 10px
+    calc(
+      8px + env(safe-area-inset-bottom, 0px) +
+        var(--dsha-zc-ime-fallback, 0px)
+    ) !important;
+  box-sizing: border-box !important;
+}
+
+/* 键盘已由原生收缩 WebView 时，底部安全区被键盘覆盖，不再重复留白。 */
+html.dsha-zc-phone.dsha-zc-ime-open [data-testid="v4-composer"] {
+  padding-bottom: 8px !important;
+}
+
+html.dsha-zc-phone .chat-composer-input-surface {
+  border-radius: 22px !important;
+  border: 1px solid var(--color-border, rgba(255, 255, 255, 0.12)) !important;
+  background: var(--color-surface, #1d1d1d) !important;
+  overflow: hidden !important;
+}
+
+html.dsha-zc-phone [data-testid="v4-composer-input"] {
+  min-height: 40px !important;
+  max-height: 132px !important;
+  padding: 9px 4px !important;
+  font-size: 16px !important;
+  line-height: 22px !important;
+}
+
+html.dsha-zc-phone [data-testid="chat-attachment-button"],
+html.dsha-zc-phone [data-testid="v4-composer-send"],
+html.dsha-zc-phone [data-testid="v4-stop"] {
+  min-width: 40px !important;
+  min-height: 40px !important;
+}
+
+html.dsha-zc-phone [data-testid="v4-composer-send"] {
+  border-radius: 999px !important;
+}
+
+html.dsha-zc-phone [data-testid="v4-composer"] [class*="flex-wrap"] {
+  row-gap: 4px;
+}
+
+/*
+ * 弹窗与菜单：窄屏不超出视口，长内容内部滚动；条目保持 42px 以上的触摸高度。
+ */
+html.dsha-zc-phone [data-slot="dialog-content"] {
+  max-width: calc(100vw - 20px) !important;
+  max-height: 86dvh !important;
+  overflow-y: auto !important;
+  border-radius: 18px !important;
+}
+
+html.dsha-zc-phone [data-slot="dropdown-menu-content"],
+html.dsha-zc-phone [data-slot="popover-content"],
+html.dsha-zc-phone [data-slot="select-content"] {
+  max-width: calc(100vw - 16px) !important;
+  max-height: 60dvh !important;
+  overflow-y: auto !important;
+}
+
+html.dsha-zc-phone [role="menuitem"],
+html.dsha-zc-phone [data-slot="dropdown-menu-item"] {
+  min-height: 42px !important;
+}
+
+html.dsha-zc-phone button,
+html.dsha-zc-phone [role="button"] {
+  touch-action: manipulation;
+}
+
+html.dsha-zc-phone [data-testid^="v4-copy"] {
+  min-width: 32px !important;
+  min-height: 32px !important;
+}
+
+@media (max-height: 520px) and (orientation: landscape) {
+  html.dsha-zc-phone {
+    --dsha-zc-topbar-h: 44px;
+  }
+
+  html.dsha-zc-phone [data-testid="v4-composer-input"] {
+    max-height: 96px !important;
+  }
+
+  html.dsha-zc-phone [data-testid="chat-tool-call-block"] [class*="rounded-xl"][class*="bg-surface"] {
+    max-height: 40vh !important;
+  }
+
+  /* 横屏首屏优先保证输入框可见：收起装饰性 hero，压缩顶部占位。 */
+  html.dsha-zc-phone [data-dsha-zc-empty] {
+    justify-content: flex-start !important;
+    padding-top: 2px !important;
+  }
+
+  html.dsha-zc-phone [data-dsha-zc-empty]::before {
+    min-height: 0 !important;
+    flex-basis: 0 !important;
+  }
+
+  html.dsha-zc-phone [data-dsha-zc-empty] [data-testid="chat-empty"] {
+    display: none !important;
+  }
+
+  html.dsha-zc-phone [data-dsha-zc-empty] [data-testid="conversation-bottom-dock-transition"] {
+    margin-top: 0 !important;
+  }
+
+  html.dsha-zc-phone [data-dsha-zc-empty] [data-testid="v4-composer"] {
+    padding-top: 2px !important;
+    padding-bottom: 4px !important;
+  }
+}
