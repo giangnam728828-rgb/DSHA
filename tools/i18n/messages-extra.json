@@ -16058,5 +16058,21 @@
     "files": [
       "app/src/main/java/com/deepseekharness/app/ui/DeviceGrantsFragment.java"
     ]
+  },
+  {
+    "id": "x2100205",
+    "zh": "ZCode 桌面版",
+    "en": "ZCode desktop",
+    "files": [
+      "app/src/main/res/layout/fragment_launch.xml"
+    ]
+  },
+  {
+    "id": "x2100206",
+    "zh": "独立工作台，与 DeepSeek 并行运行",
+    "en": "Runs alongside DeepSeek as a second workbench",
+    "files": [
+      "app/src/main/res/layout/fragment_launch.xml"
+    ]
   }
 ]

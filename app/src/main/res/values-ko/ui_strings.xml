@@ -284,6 +284,8 @@
     <string name="welcome_eyebrow0" formatted="false">"DEEPSEEK HARNESS · ANDROID"</string>
     <string name="welcome_eyebrow1" formatted="false">"01 / 나만의 흐름에 맞게"</string>
     <string name="welcome_eyebrow2" formatted="false">"02 / 내 데이터, 내 선택"</string>
+    <string name="zcode_entry" formatted="false">"ZCode 데스크톱"</string>
+    <string name="zcode_entry_hint" formatted="false">"DeepSeek와 나란히 실행되는 두 번째 작업 공간"</string>
     <plurals name="plugin_count">
         <item quantity="other">"플러그인 %d개"</item>
     </plurals>

@@ -147,7 +147,9 @@
     "welcome-notice-patch.json",
     "workspace-directory-policy-patch.json",
     "zcode-install.sh",
-    "zcode-start.sh"
+    "zcode-start.sh",
+    "zcode/mobile.css",
+    "zcode/mobile.js"
   ],
   "packagedTrees": [
     "app-integration",
@@ -306,12 +308,21 @@
       ]
     },
     {
-      "source": "app/src/main/java/com/deepseekharness/app/ui/ZcodeRuntime.java",
+      "source": "app/src/main/java/com/deepseekharness/app/zcode/ZcodeGuestControl.java",
       "method": "readAsset",
       "contract": "ZCode guest runtime scripts are read from the APK and executed inside the Ubuntu guest; they are not managed runtime inputs.",
       "assets": [
         "zcode-install.sh",
         "zcode-start.sh"
+      ]
+    },
+    {
+      "source": "app/src/main/java/com/deepseekharness/app/ui/ZcodeWebScripts.java",
+      "method": "read",
+      "contract": "ZCode mobile layout adapter is injected into the ZCode origin only; it never ships into the guest and never reaches DSH pages.",
+      "assets": [
+        "zcode/mobile.css",
+        "zcode/mobile.js"
       ]
     }
   ],

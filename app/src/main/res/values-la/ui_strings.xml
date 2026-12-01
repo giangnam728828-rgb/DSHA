@@ -284,6 +284,8 @@
     <string name="welcome_eyebrow0" formatted="false">"DEEPSEEK HARNESS · ANDROID"</string>
     <string name="welcome_eyebrow1" formatted="false">"01 / AD CURSUM TUUM FACTUM"</string>
     <string name="welcome_eyebrow2" formatted="false">"02 / DATA TUA, ELECTIO TUA"</string>
+    <string name="zcode_entry" formatted="false">"ZCode mensalis"</string>
+    <string name="zcode_entry_hint" formatted="false">"Alterum opus tabularium iuxta DeepSeek currit"</string>
     <plurals name="plugin_count">
         <item quantity="one">"%d additamentum"</item>
         <item quantity="other">"%d additamenta"</item>

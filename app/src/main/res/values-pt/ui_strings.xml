@@ -284,6 +284,8 @@
     <string name="welcome_eyebrow0" formatted="false">"DEEPSEEK HARNESS · ANDROID"</string>
     <string name="welcome_eyebrow1" formatted="false">"01 / FEITO PARA O SEU RITMO"</string>
     <string name="welcome_eyebrow2" formatted="false">"02 / OS SEUS DADOS, A SUA ESCOLHA"</string>
+    <string name="zcode_entry" formatted="false">"ZCode para desktop"</string>
+    <string name="zcode_entry_hint" formatted="false">"Funciona ao lado do DeepSeek como segundo espaço de trabalho"</string>
     <plurals name="plugin_count">
         <item quantity="one">"%d plugin"</item>
         <item quantity="many">"%d plugins"</item>
