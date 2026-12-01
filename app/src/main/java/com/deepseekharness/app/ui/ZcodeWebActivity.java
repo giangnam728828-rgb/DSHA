@@ -1,6 +1,5 @@
 package com.deepseekharness.app.ui;
 
-import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -11,7 +10,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
-import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -33,6 +31,8 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -44,10 +44,12 @@ import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
 import com.deepseekharness.app.util.UiText;
+import com.deepseekharness.app.zcode.ZcodeBridge;
+import com.deepseekharness.app.zcode.ZcodeFileName;
+import com.deepseekharness.app.zcode.ZcodeNavPolicy;
+import com.deepseekharness.app.zcode.ZcodeRuntimeManager;
+import com.deepseekharness.app.zcode.ZcodeRuntimeState;
 
-import org.json.JSONObject;
-
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -66,13 +68,18 @@ import java.util.List;
  * DeepSeek 共享 Cookie、互相覆盖页面。这里只访问 127.0.0.1:3030，不读任何 DSH 的 Web 地址、
  * 不交换 DSH 的鉴权 Cookie、也不要求 DSH 的聊天服务在跑。
  */
-public final class ZcodeWebActivity extends Activity {
+public final class ZcodeWebActivity extends ComponentActivity {
 
   private static final String STATE_URL = "zcode.state.url";
   private static final String STATE_PHASE = "zcode.state.phase";
 
   private static final int REQ_FILE = 9101;
   private static final int REQ_SAVE = 9102;
+
+  /** 单次最多选 10 个文件，总量 512 MiB；超出直接拒绝并提示，不静默截断。 */
+  private static final int MAX_UPLOAD_FILES = 10;
+
+  private static final long MAX_UPLOAD_BYTES = 512L * 1024 * 1024;
 
   private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -97,6 +104,23 @@ public final class ZcodeWebActivity extends Activity {
   private File pendingBlob;
   private boolean saveInFlight;
 
+  private ZcodeRuntimeManager runtime;
+  private ZcodeBridge bridge;
+  private int rendererRecoveries;
+
+  /** 运行时状态监听：恢复成功后自动把页面接回来，不需要用户再点一次。 */
+  private final ZcodeRuntimeManager.Listener runtimeListener =
+      (previous, state, detail) ->
+          main.post(
+              () -> {
+                if (state != ZcodeRuntimeState.READY || web == null) return;
+                if (errorPane != null && errorPane.getVisibility() == View.VISIBLE) {
+                  rendererLost = false;
+                  hideError();
+                  loadPage(pageUrl());
+                }
+              });
+
   public static Intent intent(Context ctx) {
     return new Intent(ctx, ZcodeWebActivity.class);
   }
@@ -105,6 +129,8 @@ public final class ZcodeWebActivity extends Activity {
   protected void onCreate(Bundle saved) {
     super.onCreate(saved);
     session = new ZcodeWebSession();
+    runtime = ZcodeRuntimeManager.from(this);
+    bridge = new ZcodeBridge(new BridgeHost());
     if (saved != null) {
       String url = saved.getString(STATE_URL);
       String phase = saved.getString(STATE_PHASE);
@@ -115,7 +141,9 @@ public final class ZcodeWebActivity extends Activity {
       session.markRestored();
     }
     buildUi();
+    installBackHandler();
     attachWebView(saved != null);
+    runtime.addListener(runtimeListener);
   }
 
   @Override
@@ -137,6 +165,7 @@ public final class ZcodeWebActivity extends Activity {
     if (web != null) web.onResume();
     // 前后台切换不主动重载；只有页面真的丢了服务才需要重连。
     if (rendererLost || session.getPhase() == ZcodeWebSession.Phase.SERVICE_LOST) {
+      if (runtime != null) runtime.refresh();
       showError(
           UiText.choose(
               "ZCode 页面已断开，需要重新连接。", "The ZCode page was disconnected. Reconnect to continue."));
@@ -145,6 +174,7 @@ public final class ZcodeWebActivity extends Activity {
 
   @Override
   protected void onDestroy() {
+    if (runtime != null) runtime.removeListener(runtimeListener);
     if (web != null) {
       ViewGroup parent = (ViewGroup) web.getParent();
       if (parent != null) parent.removeView(web);
@@ -161,17 +191,37 @@ public final class ZcodeWebActivity extends Activity {
     super.onDestroy();
   }
 
-  @Override
-  public void onBackPressed() {
+  /**
+   * 返回先收抽屉、再退页面历史，最后才交给系统。
+   *
+   * <p>清单里 {@code enableOnBackInvokedCallback} 已开启，API 33+ 不会回调
+   * {@code onBackPressed}，所以统一走 AndroidX 的返回分发器；最后一跳把回调关掉再分发，
+   * 避免再次进入自己。
+   */
+  private void installBackHandler() {
+    getOnBackPressedDispatcher()
+        .addCallback(
+            this,
+            new OnBackPressedCallback(true) {
+              @Override
+              public void handleOnBackPressed() {
+                if (stepBack()) return;
+                setEnabled(false);
+                getOnBackPressedDispatcher().onBackPressed();
+              }
+            });
+  }
+
+  private boolean stepBack() {
     if (drawerOpen) {
       closeDrawer();
-      return;
+      return true;
     }
     if (web != null && web.canGoBack()) {
       web.goBack();
-      return;
+      return true;
     }
-    super.onBackPressed();
+    return false;
   }
 
   // ---------------------------------------------------------------- 视图与页面
@@ -253,6 +303,20 @@ public final class ZcodeWebActivity extends Activity {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
     closeLp.topMargin = dp(4);
     errorPane.addView(close, closeLp);
+
+    Button stopService = new Button(this);
+    stopService.setText(UiText.choose("停止 ZCode 服务", "Stop ZCode service"));
+    stopService.setOnClickListener(
+        v -> {
+          if (runtime == null) return;
+          runtime.stop();
+          toast(UiText.choose("正在停止 ZCode 服务…", "Stopping the ZCode service…"));
+        });
+    LinearLayout.LayoutParams stopLp =
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    stopLp.topMargin = dp(4);
+    errorPane.addView(stopService, stopLp);
 
     root.addView(errorPane, match());
   }
@@ -379,11 +443,25 @@ public final class ZcodeWebActivity extends Activity {
   private void reconnect() {
     rendererLost = false;
     hideError();
+    if (runtime != null && !runtime.state().isServing()) {
+      // 后端确实停了：交给 Runtime 走完整启动流程，页面等 READY 再自动接回。
+      showProgress(true);
+      runtime.start();
+      return;
+    }
     if (web == null) {
       attachWebView(false);
       return;
     }
     loadPage(pageUrl());
+  }
+
+  /** 渲染层恢复：用同一个独立 Profile 重建 WebView，再加载最近一次有效页面。 */
+  private void recoverRenderer() {
+    if (isFinishing() || isDestroyed()) return;
+    rendererLost = false;
+    hideError();
+    attachWebView(false);
   }
 
   // ---------------------------------------------------------------- 页面回调
@@ -429,6 +507,8 @@ public final class ZcodeWebActivity extends Activity {
             UiText.choose(
                 "ZCode 本地服务没有响应，可能已经退出。",
                 "The local ZCode service is not responding. It may have stopped."));
+        // 先让运行时核对：页面坏了但服务还在时只重载页面，服务真退出才走恢复。
+        if (runtime != null) runtime.recover("page-load");
       } else {
         session.markFailed(reason, session.getGeneration());
         showError(UiText.choose("页面加载失败。", "The page failed to load."));
@@ -452,6 +532,7 @@ public final class ZcodeWebActivity extends Activity {
 
     @Override
     public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+      // 渲染进程退出只是页面层故障：Runtime 和 Node 进程都还在，不能因此重启后端。
       rendererLost = true;
       session.markServiceLost("renderer", session.getGeneration());
       if (view != null) {
@@ -461,9 +542,16 @@ public final class ZcodeWebActivity extends Activity {
       }
       if (web == view) web = null;
       showProgress(false);
-      showError(
-          UiText.choose(
-              "渲染进程被系统回收，需要重新打开页面。", "The renderer was reclaimed by the system. Reopen the page."));
+      if (rendererRecoveries < 2) {
+        rendererRecoveries++;
+        toast(UiText.choose("渲染进程被回收，正在恢复页面…", "Renderer was reclaimed. Restoring the page…"));
+        main.postDelayed(ZcodeWebActivity.this::recoverRenderer, 300);
+      } else {
+        showError(
+            UiText.choose(
+                "渲染进程多次被系统回收，页面无法自动恢复。",
+                "The renderer was reclaimed repeatedly; the page cannot recover automatically."));
+      }
       return true;
     }
 
@@ -475,21 +563,27 @@ public final class ZcodeWebActivity extends Activity {
     }
   }
 
-  /** 只允许 ZCode 自己的来源和登录域名留在 WebView；其余交给系统浏览器。 */
+  /** 只允许 ZCode 自己的来源和登录域名留在 WebView；明文外站与未知 scheme 直接拒绝。 */
   private boolean route(String url) {
     if (url == null) return true;
-    if (ZcodeWebScripts.isAllowedOrigin(url)) return false;
-    if (ZcodeWebSession.isAuthHost(url)) {
-      // OAuth 登录页必须在 WebView 内完成；zcode:// 只是"打开桌面 App"的便利链接，
-      // 授权结果由 ZCode 服务端轮询取得，这里拦截掉即可，不让系统报协议错误。
-      return url.toLowerCase(java.util.Locale.ROOT).startsWith("zcode://");
+    switch (ZcodeNavPolicy.decide(url)) {
+      case WEBVIEW:
+        return false;
+      case EXTERNAL:
+        openExternal(url);
+        return true;
+      default:
+        // 包括 zcode://、file://、未知 scheme：不跳转，也不交给系统执行。
+        return true;
     }
+  }
+
+  private void openExternal(String url) {
     try {
       startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
     } catch (ActivityNotFoundException ignored) {
       // 没有浏览器可接管时留在当前页面，不弹崩溃。
     }
-    return true;
   }
 
   private final class Chrome extends WebChromeClient {
@@ -571,12 +665,46 @@ public final class ZcodeWebActivity extends Activity {
     if (data.getClipData() != null) {
       for (int i = 0; i < data.getClipData().getItemCount(); i++) {
         Uri uri = data.getClipData().getItemAt(i).getUri();
-        if (uri != null) uris.add(uri);
+        if (uri != null && !uris.contains(uri)) uris.add(uri);
       }
     } else if (data.getData() != null) {
       uris.add(data.getData());
     }
+    if (uris.size() > MAX_UPLOAD_FILES) {
+      toast(
+          String.format(
+              java.util.Locale.ROOT,
+              UiText.choose("一次最多选择 %s 个文件。", "Select at most %s files."),
+              MAX_UPLOAD_FILES));
+      callback.onReceiveValue(null);
+      return;
+    }
+    long total = 0;
+    for (Uri uri : uris) {
+      long size = sizeOf(uri);
+      if (size > 0) total += size;
+      if (total > MAX_UPLOAD_BYTES) {
+        toast(UiText.choose("所选文件超过 512MB，请分批上传。", "Selection exceeds 512MB; upload in batches."));
+        callback.onReceiveValue(null);
+        return;
+      }
+    }
     callback.onReceiveValue(uris.isEmpty() ? null : uris.toArray(new Uri[0]));
+  }
+
+  /** 只查询系统给的 SIZE 列；查不到就当未知，不尝试把 content URI 转成真实路径。 */
+  private long sizeOf(Uri uri) {
+    try (android.database.Cursor cursor =
+        getContentResolver()
+            .query(uri, new String[] {android.provider.OpenableColumns.SIZE}, null, null, null)) {
+      if (cursor != null && cursor.moveToFirst()) {
+        int column = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE);
+        if (column >= 0 && !cursor.isNull(column)) return cursor.getLong(column);
+      }
+    } catch (RuntimeException ignored) {
+      // 提供方不返回 SIZE 时按未知处理；WebView 仍会按流读取。
+    }
+    return 0;
   }
 
   private void cancelFileCallback() {
@@ -621,46 +749,104 @@ public final class ZcodeWebActivity extends Activity {
     }
     String url = pendingUrl;
     File blob = pendingBlob;
+    String name = pendingName;
+    String mime = pendingMime;
     pendingUrl = null;
     pendingBlob = null;
     new Thread(
             () -> {
               boolean ok = blob != null ? copyFile(blob, target) : copyUrl(url, target);
               if (blob != null) blob.delete();
-              toast(
-                  ok
-                      ? UiText.choose("文件已保存。", "File saved.")
-                      : UiText.choose("保存失败。", "Could not save the file."));
+              main.post(
+                  () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!ok) {
+                      toast(UiText.choose("保存失败。", "Could not save the file."));
+                      return;
+                    }
+                    offerOpenOrShare(target, name, mime);
+                  });
             },
             "zcode-save")
         .start();
   }
 
-  /** 只从 ZCode 本地服务取数据；不跟外部重定向到别的站点。 */
+  /** 保存成功后给出"打开 / 分享"两个出口；都走系统授权，不复制到应用私有目录。 */
+  private void offerOpenOrShare(Uri target, String name, String mime) {
+    String type = mime == null || mime.isEmpty() ? "application/octet-stream" : mime;
+    new android.app.AlertDialog.Builder(this)
+        .setTitle(name == null ? "ZCode" : name)
+        .setMessage(UiText.choose("文件已保存。", "File saved."))
+        .setPositiveButton(
+            UiText.choose("打开", "Open"),
+            (dialog, which) -> {
+              try {
+                startActivity(
+                    new Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(target, type)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+              } catch (ActivityNotFoundException noViewer) {
+                toast(UiText.choose("没有可以打开该文件的应用。", "No app can open this file."));
+              }
+            })
+        .setNeutralButton(
+            UiText.choose("分享", "Share"),
+            (dialog, which) -> {
+              Intent send =
+                  new Intent(Intent.ACTION_SEND)
+                      .setType(type)
+                      .putExtra(Intent.EXTRA_STREAM, target)
+                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              try {
+                startActivity(Intent.createChooser(send, UiText.choose("分享文件", "Share file")));
+              } catch (ActivityNotFoundException noTarget) {
+                toast(UiText.choose("没有可以分享的应用。", "No app can share this file."));
+              }
+            })
+        .setNegativeButton(UiText.choose("关闭", "Close"), null)
+        .show();
+  }
+
+  /** 只从 ZCode 本地服务取数据；同源重定向最多跟三次，跨源一律失败。 */
   private boolean copyUrl(String url, Uri target) {
-    if (url == null || !ZcodeWebSession.isZcodeUrl(url)) return false;
-    try {
-      HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-      conn.setConnectTimeout(15_000);
-      conn.setReadTimeout(30_000);
-      // 只带 ZCode 自己 Profile 的 Cookie；读不到就不带，绝不借用 DSH 的会话。
-      CookieManager manager = cookies != null ? cookies : CookieManager.getInstance();
-      String cookie = manager.getCookie(url);
-      if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
-      conn.connect();
-      if (conn.getResponseCode() != 200) return false;
-      try (InputStream in = conn.getInputStream();
-          OutputStream out = getContentResolver().openOutputStream(target)) {
-        if (out == null) return false;
-        byte[] buffer = new byte[64 * 1024];
-        int read;
-        while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
+    String current = url;
+    for (int hop = 0; hop < 4 && current != null; hop++) {
+      if (!ZcodeWebSession.isZcodeUrl(current)) return false;
+      HttpURLConnection conn = null;
+      try {
+        conn = (HttpURLConnection) new URL(current).openConnection();
+        conn.setConnectTimeout(15_000);
+        conn.setReadTimeout(30_000);
+        // 手动处理重定向：只允许回到 ZCode 自己的来源，避免被导到外部站点。
+        conn.setInstanceFollowRedirects(false);
+        // 只带 ZCode 自己 Profile 的 Cookie；读不到就不带，绝不借用 DSH 的会话。
+        CookieManager manager = cookies != null ? cookies : CookieManager.getInstance();
+        String cookie = manager.getCookie(current);
+        if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+        int status = conn.getResponseCode();
+        if (status >= 300 && status < 400) {
+          String location = conn.getHeaderField("Location");
+          conn.disconnect();
+          if (location == null) return false;
+          current = new URL(new URL(current), location).toString();
+          continue;
+        }
+        if (status != 200) return false;
+        try (InputStream in = conn.getInputStream();
+            OutputStream out = getContentResolver().openOutputStream(target)) {
+          if (out == null) return false;
+          byte[] buffer = new byte[64 * 1024];
+          int read;
+          while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
+        }
+        return true;
+      } catch (Exception failed) {
+        return false;
+      } finally {
+        if (conn != null) conn.disconnect();
       }
-      conn.disconnect();
-      return true;
-    } catch (Exception failed) {
-      return false;
     }
+    return false;
   }
 
   private boolean copyFile(File source, Uri target) {
@@ -681,6 +867,7 @@ public final class ZcodeWebActivity extends Activity {
     pendingBlob = null;
   }
 
+  /** 网页给的文件名只作建议：先净化成纯文件名，再交给系统保存对话框。 */
   static String fileName(String contentDisposition, String url) {
     String name = "";
     if (contentDisposition != null) {
@@ -700,7 +887,7 @@ public final class ZcodeWebActivity extends Activity {
         if (query >= 0) name = name.substring(0, query);
       }
     }
-    return name.isEmpty() ? "zcode-file" : name;
+    return ZcodeFileName.sanitize(name.isEmpty() ? "zcode-file" : name);
   }
 
   // ---------------------------------------------------------------- 页面消息
@@ -712,44 +899,76 @@ public final class ZcodeWebActivity extends Activity {
       boolean isMainFrame,
       JavaScriptReplyProxy replyProxy) {
     if (message == null || message.getData() == null) return;
-    if (!ZcodeWebScripts.isAllowedOrigin(String.valueOf(sourceOrigin))) return;
-    try {
-      JSONObject payload = new JSONObject(message.getData());
-      String type = payload.optString("type");
-      if ("drawer".equals(type)) {
-        drawerOpen = payload.optBoolean("open");
-        return;
-      }
-      if ("blob-download".equals(type)) {
-        onBlobDownload(payload);
-      }
-    } catch (Exception ignored) {
-      // 页面消息只用于诊断和下载，解析失败不影响页面本身。
-    }
+    boolean allowed = ZcodeWebScripts.isAllowedOrigin(String.valueOf(sourceOrigin));
+    bridge.handle(message.getData(), isMainFrame, allowed);
   }
 
-  private void onBlobDownload(JSONObject payload) {
-    if (!"ok".equals(payload.optString("status"))) {
-      toast(UiText.choose("文件导出失败。", "Could not export the file."));
-      return;
+  /** 桥接宿主：只转发已校验的动作，不在这里再做解析。 */
+  private final class BridgeHost implements ZcodeBridge.Host {
+    @Override
+    public void onDrawer(boolean open) {
+      drawerOpen = open;
     }
-    String encoded = payload.optString("data");
-    if (encoded.isEmpty()) return;
-    try {
-      byte[] bytes = Base64.decode(encoded, Base64.DEFAULT);
-      File temp = new File(getCacheDir(), "zcode-download.bin");
-      try (FileOutputStream out = new FileOutputStream(temp)) {
-        out.write(bytes);
+
+    @Override
+    public void onShare(String text, String title) {
+      Intent send =
+          new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
+      if (title != null && !title.isEmpty()) send.putExtra(Intent.EXTRA_SUBJECT, title);
+      try {
+        startActivity(Intent.createChooser(send, UiText.choose("分享", "Share")));
+      } catch (ActivityNotFoundException noTarget) {
+        toast(UiText.choose("没有可以分享的应用。", "No app can share this text."));
       }
-      clearBlob();
-      pendingBlob = temp;
-      pendingUrl = null;
-      pendingMime = payload.optString("mime", "application/octet-stream");
-      pendingName = payload.optString("name", "zcode-file");
-      requestSaveTarget(pendingName, pendingMime);
-    } catch (Exception failed) {
-      clearBlob();
-      toast(UiText.choose("文件导出失败。", "Could not export the file."));
+    }
+
+    @Override
+    public void onOpenExternal(String url) {
+      openExternal(url);
+    }
+
+    @Override
+    public boolean onSaveDownload(String name, String mime, byte[] data) {
+      if (saveInFlight) return false;
+      try {
+        File temp = new File(getCacheDir(), "zcode-dl-" + System.currentTimeMillis() + ".bin");
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+          out.write(data);
+        }
+        clearBlob();
+        pendingBlob = temp;
+        pendingUrl = null;
+        pendingMime = mime;
+        pendingName = name;
+        requestSaveTarget(name, mime);
+        return true;
+      } catch (Exception failed) {
+        clearBlob();
+        return false;
+      }
+    }
+
+    @Override
+    public void onAdapter(String status, String version) {
+      if (!"ok".equals(status)) {
+        android.util.Log.w("ZcodeWeb", "mobile adapter status=" + status + " version=" + version);
+      }
+    }
+
+    @Override
+    public void onAuthComplete() {
+      // 登录页回到 ZCode 来源时，页面自己会刷新；这里只补一次当前页面状态。
+      if (web != null && ZcodeWebSession.isZcodeUrl(web.getUrl()))
+        session.markReady(web.getUrl(), session.getGeneration());
+    }
+
+    @Override
+    public void onRejected(String reason) {
+      // 拒绝不改变页面，只留一条有界诊断；文件导出失败要给用户可见的提示。
+      if ("TOO_LARGE".equals(reason) || "STATUS_REJECTED".equals(reason)) {
+        toast(UiText.choose("文件导出失败或文件过大。", "Export failed or the file is too large."));
+      }
+      android.util.Log.w("ZcodeBridge", "rejected " + reason);
     }
   }
 
