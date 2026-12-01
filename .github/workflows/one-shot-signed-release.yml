@@ -8,9 +8,18 @@ permissions:
   contents: read
 
 jobs:
+  inputs:
+    uses: ./.github/workflows/_node-inputs.yml
+    with:
+      rebuild_runtime: true
+      artifact: one-shot-inputs
   sign:
+    needs: inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      ASSET_SHA: ${{ needs.inputs.outputs.sha256 }}
+      ASSET_FORMAT: ${{ needs.inputs.outputs.format }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,6 +28,9 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           ndk: 'true'
+      - uses: ./.github/actions/restore-handoff
+        with:
+          artifact: ${{ needs.inputs.outputs.artifact }}
       - name: Restore signing key
         env:
           KEYSTORE_B64: ${{ secrets.DSHA_KEYSTORE_B64 }}
