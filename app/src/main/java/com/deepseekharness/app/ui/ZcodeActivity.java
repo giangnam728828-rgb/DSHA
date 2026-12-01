@@ -72,7 +72,9 @@ public final class ZcodeActivity extends Activity {
     root.addView(title, matchWrap());
 
     TextView sub = new TextView(this);
-    sub.setText(UiText.choose("桌面版工作台 · 独立于 DeepSeek 运行", "Desktop workbench, runs independently of DeepSeek"));
+    sub.setText(
+        UiText.choose(
+            "桌面版工作台 · 独立于 DeepSeek 运行", "Desktop workbench, runs independently of DeepSeek"));
     sub.setTextColor(Color.parseColor("#8A93A0"));
     sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
     sub.setGravity(Gravity.CENTER);
@@ -95,8 +97,8 @@ public final class ZcodeActivity extends Activity {
     root.addView(status, stLp);
 
     ScrollView scroll = new ScrollView(this);
-    LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, dp(160));
+    LinearLayout.LayoutParams scrollLp =
+        new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160));
     scrollLp.topMargin = dp(14);
     detail = new TextView(this);
     detail.setTextColor(Color.parseColor("#6F7885"));
@@ -110,8 +112,9 @@ public final class ZcodeActivity extends Activity {
     retry.setText(UiText.choose("重试", "Retry"));
     retry.setVisibility(View.GONE);
     retry.setOnClickListener(v -> begin());
-    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    LinearLayout.LayoutParams rLp =
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
     rLp.topMargin = dp(12);
     root.addView(retry, rLp);
 
@@ -121,34 +124,39 @@ public final class ZcodeActivity extends Activity {
   private void begin() {
     if (working) return;
     working = true;
-    runOnUiThread(() -> {
-      bar.setVisibility(View.VISIBLE);
-      retry.setVisibility(View.GONE);
-      detail.setVisibility(View.GONE);
-      status.setText(UiText.choose("正在检查共享 Ubuntu 环境…", "Checking the shared Ubuntu environment…"));
-    });
-    new Thread(() -> {
-      // 顺序固定：先确认共享 Guest 可用、没有并发维护，再谈安装和启动。
-      // 以前是"装完、启动完才发现 Guest 不可用"，用户白等几分钟才看到错误。
-      String blocker = environmentBlocker();
-      if (blocker != null) {
-        fail(blocker);
-        working = false;
-        return;
-      }
-      status(UiText.choose("环境就绪，正在准备 ZCode…", "Environment ready. Preparing ZCode…"));
-      String log = ZcodeRuntime.prepare(this, stage -> status(stage));
-      if (!isFinishing() && !isDestroyed()) {
-        if (log == null) {
-          status(UiText.choose("正在打开 ZCode…", "Opening ZCode…"));
-          startActivity(ZcodeWebActivity.intent(this));
-          finish();
-        } else {
-          fail(log);
-        }
-      }
-      working = false;
-    }, "zcode-bringup").start();
+    runOnUiThread(
+        () -> {
+          bar.setVisibility(View.VISIBLE);
+          retry.setVisibility(View.GONE);
+          detail.setVisibility(View.GONE);
+          status.setText(
+              UiText.choose("正在检查共享 Ubuntu 环境…", "Checking the shared Ubuntu environment…"));
+        });
+    new Thread(
+            () -> {
+              // 顺序固定：先确认共享 Guest 可用、没有并发维护，再谈安装和启动。
+              // 以前是"装完、启动完才发现 Guest 不可用"，用户白等几分钟才看到错误。
+              String blocker = environmentBlocker();
+              if (blocker != null) {
+                fail(blocker);
+                working = false;
+                return;
+              }
+              status(UiText.choose("环境就绪，正在准备 ZCode…", "Environment ready. Preparing ZCode…"));
+              String log = ZcodeRuntime.prepare(this, stage -> status(stage));
+              if (!isFinishing() && !isDestroyed()) {
+                if (log == null) {
+                  status(UiText.choose("正在打开 ZCode…", "Opening ZCode…"));
+                  startActivity(ZcodeWebActivity.intent(this));
+                  finish();
+                } else {
+                  fail(log);
+                }
+              }
+              working = false;
+            },
+            "zcode-bringup")
+        .start();
   }
 
   /**
@@ -185,19 +193,21 @@ public final class ZcodeActivity extends Activity {
   }
 
   private void status(String text) {
-    main.post(() -> {
-      if (status != null) status.setText(text);
-    });
+    main.post(
+        () -> {
+          if (status != null) status.setText(text);
+        });
   }
 
   private void fail(String output) {
-    main.post(() -> {
-      bar.setVisibility(View.GONE);
-      status.setText(UiText.choose("ZCode 没有启动成功", "ZCode failed to start"));
-      detail.setText(output);
-      detail.setVisibility(View.VISIBLE);
-      retry.setVisibility(View.VISIBLE);
-    });
+    main.post(
+        () -> {
+          bar.setVisibility(View.GONE);
+          status.setText(UiText.choose("ZCode 没有启动成功", "ZCode failed to start"));
+          detail.setText(output);
+          detail.setVisibility(View.VISIBLE);
+          retry.setVisibility(View.VISIBLE);
+        });
   }
 
   private LinearLayout.LayoutParams matchWrap() {

@@ -43,7 +43,8 @@ public final class ZcodeProfileIsolationTest {
     String dsh = "http://127.0.0.1:" + Constants.DSH_WEB_PORT + "/";
     assertFalse(ZcodeWebScripts.isAllowedOrigin(dsh));
     assertFalse(ZcodeWebSession.isZcodeUrl(dsh));
-    assertFalse(ZcodeWebScripts.allowedOrigins().contains("http://127.0.0.1:" + Constants.DSH_WEB_PORT));
+    assertFalse(
+        ZcodeWebScripts.allowedOrigins().contains("http://127.0.0.1:" + Constants.DSH_WEB_PORT));
   }
 
   @Test
@@ -52,7 +53,8 @@ public final class ZcodeProfileIsolationTest {
     String dsh = "http://127.0.0.1:" + Constants.DSH_WEB_PORT + "/";
     assertNotEquals(zcode, dsh);
     // ZCode 的备用主机名也只指向自己的端口，不会变成 DSH 的地址。
-    assertEquals("http://localhost:3030/",
+    assertEquals(
+        "http://localhost:3030/",
         ZcodeWebSession.pageUrl(ZcodeWebSession.FALLBACK_HOST, ZcodeWebSession.PORT));
   }
 

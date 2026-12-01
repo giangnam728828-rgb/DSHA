@@ -48,8 +48,10 @@ final class ZcodeWebSession {
 
   private static String buildIdentity() {
     // 进程内递增 + 启动时刻，足以区分"同一次进程里的第几个页面实例"，不含设备信息。
-    return "zcode-" + Long.toString(System.currentTimeMillis(), 36)
-        + "-" + SEQUENCE.incrementAndGet();
+    return "zcode-"
+        + Long.toString(System.currentTimeMillis(), 36)
+        + "-"
+        + SEQUENCE.incrementAndGet();
   }
 
   static String pageUrl(String host, int port) {
@@ -166,7 +168,14 @@ final class ZcodeWebSession {
   }
 
   synchronized String describe() {
-    return "ZCodeSession(" + identity + ", gen=" + generation + ", phase=" + phase
-        + ", url=" + currentUrl + ")";
+    return "ZCodeSession("
+        + identity
+        + ", gen="
+        + generation
+        + ", phase="
+        + phase
+        + ", url="
+        + currentUrl
+        + ")";
   }
 }

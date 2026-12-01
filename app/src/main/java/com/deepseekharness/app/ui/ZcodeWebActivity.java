@@ -137,9 +137,9 @@ public final class ZcodeWebActivity extends Activity {
     if (web != null) web.onResume();
     // 前后台切换不主动重载；只有页面真的丢了服务才需要重连。
     if (rendererLost || session.getPhase() == ZcodeWebSession.Phase.SERVICE_LOST) {
-      showError(UiText.choose(
-          "ZCode 页面已断开，需要重新连接。",
-          "The ZCode page was disconnected. Reconnect to continue."));
+      showError(
+          UiText.choose(
+              "ZCode 页面已断开，需要重新连接。", "The ZCode page was disconnected. Reconnect to continue."));
     }
   }
 
@@ -190,21 +190,24 @@ public final class ZcodeWebActivity extends Activity {
     controller.setAppearanceLightStatusBars(false);
     controller.setAppearanceLightNavigationBars(false);
     getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-    ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
-      var safe = insets.getInsets(
-          WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
-      int keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
-      // 键盘只收缩一次：这里缩 WebView，网页不再叠加同样的高度。
-      root.setPadding(safe.left, safe.top, safe.right, Math.max(safe.bottom, keyboard));
-      applyIme(keyboard);
-      return WindowInsetsCompat.CONSUMED;
-    });
+    ViewCompat.setOnApplyWindowInsetsListener(
+        root,
+        (view, insets) -> {
+          var safe =
+              insets.getInsets(
+                  WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+          int keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+          // 键盘只收缩一次：这里缩 WebView，网页不再叠加同样的高度。
+          root.setPadding(safe.left, safe.top, safe.right, Math.max(safe.bottom, keyboard));
+          applyIme(keyboard);
+          return WindowInsetsCompat.CONSUMED;
+        });
 
     progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
     progress.setIndeterminate(true);
     progress.setVisibility(View.GONE);
-    FrameLayout.LayoutParams progressLp = new FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, dp(2), Gravity.TOP);
+    FrameLayout.LayoutParams progressLp =
+        new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2), Gravity.TOP);
     root.addView(progress, progressLp);
 
     buildErrorPane(root);
@@ -236,16 +239,18 @@ public final class ZcodeWebActivity extends Activity {
     errorAction = new Button(this);
     errorAction.setText(UiText.choose("重新连接", "Reconnect"));
     errorAction.setOnClickListener(v -> reconnect());
-    LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    LinearLayout.LayoutParams actionLp =
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
     actionLp.topMargin = dp(8);
     errorPane.addView(errorAction, actionLp);
 
     Button close = new Button(this);
     close.setText(UiText.choose("返回", "Back"));
     close.setOnClickListener(v -> finish());
-    LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    LinearLayout.LayoutParams closeLp =
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
     closeLp.topMargin = dp(4);
     errorPane.addView(close, closeLp);
 
@@ -401,16 +406,16 @@ public final class ZcodeWebActivity extends Activity {
     }
 
     @Override
-    public void onReceivedError(
-        WebView view, WebResourceRequest request, WebResourceError error) {
+    public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
       if (!request.isForMainFrame()) return;
       int code = error == null ? -1 : error.getErrorCode();
       String reason = error == null ? "" : String.valueOf(error.getDescription());
       if (code == ERROR_CONNECT || code == ERROR_HOST_LOOKUP || code == ERROR_TIMEOUT) {
         session.markServiceLost(reason, session.getGeneration());
-        showError(UiText.choose(
-            "ZCode 本地服务没有响应，可能已经退出。",
-            "The local ZCode service is not responding. It may have stopped."));
+        showError(
+            UiText.choose(
+                "ZCode 本地服务没有响应，可能已经退出。",
+                "The local ZCode service is not responding. It may have stopped."));
       } else {
         session.markFailed(reason, session.getGeneration());
         showError(UiText.choose("页面加载失败。", "The page failed to load."));
@@ -425,9 +430,10 @@ public final class ZcodeWebActivity extends Activity {
       int status = response == null ? 0 : response.getStatusCode();
       if (status >= 500) {
         session.markServiceLost("HTTP " + status, session.getGeneration());
-        showError(UiText.choose(
-            "ZCode 服务返回错误，页面不可用。",
-            "The ZCode service returned an error and the page is unavailable."));
+        showError(
+            UiText.choose(
+                "ZCode 服务返回错误，页面不可用。",
+                "The ZCode service returned an error and the page is unavailable."));
       }
     }
 
@@ -442,9 +448,9 @@ public final class ZcodeWebActivity extends Activity {
       }
       if (web == view) web = null;
       showProgress(false);
-      showError(UiText.choose(
-          "渲染进程被系统回收，需要重新打开页面。",
-          "The renderer was reclaimed by the system. Reopen the page."));
+      showError(
+          UiText.choose(
+              "渲染进程被系统回收，需要重新打开页面。", "The renderer was reclaimed by the system. Reopen the page."));
       return true;
     }
 
@@ -571,8 +577,7 @@ public final class ZcodeWebActivity extends Activity {
       String url, String userAgent, String contentDisposition, String mimeType, long size) {
     if (!ZcodeWebSession.isZcodeUrl(url)) return;
     pendingUrl = url;
-    pendingMime = mimeType == null || mimeType.isEmpty()
-        ? "application/octet-stream" : mimeType;
+    pendingMime = mimeType == null || mimeType.isEmpty() ? "application/octet-stream" : mimeType;
     pendingName = fileName(contentDisposition, url);
     pendingBlob = null;
     requestSaveTarget(pendingName, pendingMime);
@@ -605,15 +610,17 @@ public final class ZcodeWebActivity extends Activity {
     File blob = pendingBlob;
     pendingUrl = null;
     pendingBlob = null;
-    new Thread(() -> {
-      boolean ok = blob != null
-          ? copyFile(blob, target)
-          : copyUrl(url, target);
-      if (blob != null) blob.delete();
-      toast(ok
-          ? UiText.choose("文件已保存。", "File saved.")
-          : UiText.choose("保存失败。", "Could not save the file."));
-    }, "zcode-save").start();
+    new Thread(
+            () -> {
+              boolean ok = blob != null ? copyFile(blob, target) : copyUrl(url, target);
+              if (blob != null) blob.delete();
+              toast(
+                  ok
+                      ? UiText.choose("文件已保存。", "File saved.")
+                      : UiText.choose("保存失败。", "Could not save the file."));
+            },
+            "zcode-save")
+        .start();
   }
 
   /** 只从 ZCode 本地服务取数据；不跟外部重定向到别的站点。 */
@@ -630,7 +637,7 @@ public final class ZcodeWebActivity extends Activity {
       conn.connect();
       if (conn.getResponseCode() != 200) return false;
       try (InputStream in = conn.getInputStream();
-           OutputStream out = getContentResolver().openOutputStream(target)) {
+          OutputStream out = getContentResolver().openOutputStream(target)) {
         if (out == null) return false;
         byte[] buffer = new byte[64 * 1024];
         int read;
@@ -645,7 +652,7 @@ public final class ZcodeWebActivity extends Activity {
 
   private boolean copyFile(File source, Uri target) {
     try (InputStream in = new java.io.FileInputStream(source);
-         OutputStream out = getContentResolver().openOutputStream(target)) {
+        OutputStream out = getContentResolver().openOutputStream(target)) {
       if (out == null) return false;
       byte[] buffer = new byte[64 * 1024];
       int read;
@@ -686,8 +693,11 @@ public final class ZcodeWebActivity extends Activity {
   // ---------------------------------------------------------------- 页面消息
 
   private void onPageMessage(
-      WebView view, WebMessageCompat message, Uri sourceOrigin,
-      boolean isMainFrame, JavaScriptReplyProxy replyProxy) {
+      WebView view,
+      WebMessageCompat message,
+      Uri sourceOrigin,
+      boolean isMainFrame,
+      JavaScriptReplyProxy replyProxy) {
     if (message == null || message.getData() == null) return;
     if (!ZcodeWebScripts.isAllowedOrigin(String.valueOf(sourceOrigin))) return;
     try {
@@ -773,10 +783,11 @@ public final class ZcodeWebActivity extends Activity {
   }
 
   private void toast(String text) {
-    main.post(() -> {
-      if (isFinishing() || isDestroyed()) return;
-      android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show();
-    });
+    main.post(
+        () -> {
+          if (isFinishing() || isDestroyed()) return;
+          android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show();
+        });
   }
 
   private void destroyWeb(WebView view) {

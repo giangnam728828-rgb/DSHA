@@ -143,7 +143,9 @@ final class ZcodeWebScripts {
 
   /** 键盘高度写回网页的方式：只改变量，不重复叠加布局补偿。 */
   static String imeScript(int heightPx) {
-    return "(function(){var h=" + Math.max(0, heightPx) + ";"
+    return "(function(){var h="
+        + Math.max(0, heightPx)
+        + ";"
         + "if(window.__dshaZcodeSetIme)window.__dshaZcodeSetIme(h);})();";
   }
 

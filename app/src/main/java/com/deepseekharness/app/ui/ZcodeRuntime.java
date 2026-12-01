@@ -39,9 +39,9 @@ final class ZcodeRuntime {
   static String prepare(Context ctx, Consumer<String> stage) {
     try {
       if (!(exists(ctx, READY) && exists(ctx, SERVER))) {
-        stage.accept(UiText.choose(
-            "首次使用，正在安装 ZCode 运行时（约 85MB）…",
-            "First run: installing ZCode runtime (~85MB)…"));
+        stage.accept(
+            UiText.choose(
+                "首次使用，正在安装 ZCode 运行时（约 85MB）…", "First run: installing ZCode runtime (~85MB)…"));
         String out = exec(ctx, script(ctx, "zcode-install.sh"), TimeUnit.MINUTES.toMillis(30));
         if (!out.contains("RUNTIME_READY") && !out.contains("INSTALL_OK")) {
           return out.isEmpty() ? UiText.choose("安装脚本没有输出", "Installer produced no output") : out;
@@ -84,7 +84,8 @@ final class ZcodeRuntime {
       }
       String body = head.toString();
       if (body.contains("<title>ZCode") || body.contains("id=\"root\"")) return null;
-      return UiText.choose("3030 端口有响应，但不是 ZCode 页面", "Port 3030 responded, but not with a ZCode page");
+      return UiText.choose(
+          "3030 端口有响应，但不是 ZCode 页面", "Port 3030 responded, but not with a ZCode page");
     } catch (Exception failed) {
       return String.valueOf(failed);
     } finally {
@@ -97,8 +98,16 @@ final class ZcodeRuntime {
     String body = readAsset(ctx, name);
     String encoded = Base64.encodeToString(body.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
     String path = HOME + "/" + name;
-    return "mkdir -p " + HOME + " && printf '%s' '" + encoded + "' | base64 -d > " + path
-        + " && chmod +x " + path + " && bash " + path;
+    return "mkdir -p "
+        + HOME
+        + " && printf '%s' '"
+        + encoded
+        + "' | base64 -d > "
+        + path
+        + " && chmod +x "
+        + path
+        + " && bash "
+        + path;
   }
 
   private static boolean exists(Context ctx, String path) {
@@ -114,20 +123,24 @@ final class ZcodeRuntime {
     ProotBootstrap boot = new ProotBootstrap(ctx, false);
     Process process = boot.execRootfs(command, Map.of());
     StringBuilder output = new StringBuilder();
-    Thread reader = new Thread(() -> {
-      try (InputStream in = process.getInputStream();
-           BufferedReader lines = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-        String line;
-        while ((line = lines.readLine()) != null) {
-          synchronized (output) {
-            output.append(line).append('\n');
-            if (output.length() > 40_000) output.delete(0, 20_000);
-          }
-        }
-      } catch (IOException ignored) {
-        // 进程退出时流关闭属正常。
-      }
-    }, "zcode-reader");
+    Thread reader =
+        new Thread(
+            () -> {
+              try (InputStream in = process.getInputStream();
+                  BufferedReader lines =
+                      new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = lines.readLine()) != null) {
+                  synchronized (output) {
+                    output.append(line).append('\n');
+                    if (output.length() > 40_000) output.delete(0, 20_000);
+                  }
+                }
+              } catch (IOException ignored) {
+                // 进程退出时流关闭属正常。
+              }
+            },
+            "zcode-reader");
     reader.setDaemon(true);
     reader.start();
     try {
