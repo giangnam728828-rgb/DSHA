@@ -45,6 +45,7 @@ jobs:
           echo "DSHA_KEYSTORE=$RUNNER_TEMP/zcode-release.jks" >> "$GITHUB_ENV"
           echo "DSHA_KEYSTORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
           echo "DSHA_KEY_PASSWORD=${KEY_PASSWORD:-$STORE_PASSWORD}" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_ALIAS=zcode" >> "$GITHUB_ENV"
       - name: Build and sign upstream release
         run: |
           set -eu
