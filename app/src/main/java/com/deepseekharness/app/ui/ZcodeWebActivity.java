@@ -261,6 +261,9 @@ public final class ZcodeWebActivity extends Activity {
     WebView kept = recreated ? ZcodePageKeeper.take() : null;
     if (kept != null) {
       web = kept;
+      // 复用的页面已经在用 ZCode 的 Profile，这里要把判定恢复回来，
+      // 否则后续重连会按"没有 Profile"退回 localhost，和已加载的页面不一致。
+      profileIsolated = profileInUse();
       bindWeb(web);
       shell.addView(web, 0, match());
       session.markRestored();
@@ -272,6 +275,16 @@ public final class ZcodeWebActivity extends Activity {
     web = createWebView();
     shell.addView(web, 0, match());
     loadPage(session.getLastGoodUrl());
+  }
+
+  /** 只判断"ZCode 的 Profile 是否已经建立"，不重新创建，也不碰默认 Profile。 */
+  private boolean profileInUse() {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return false;
+    try {
+      return ProfileStore.getInstance().getProfile(ZcodeWebScripts.PROFILE) != null;
+    } catch (Throwable unsupported) {
+      return false;
+    }
   }
 
   private void bindWeb(WebView view) {
