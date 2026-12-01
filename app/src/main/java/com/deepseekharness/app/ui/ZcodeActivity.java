@@ -19,24 +19,31 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.deepseekharness.app.util.UiText;
+import com.deepseekharness.app.zcode.ZcodeRuntimeManager;
+import com.deepseekharness.app.zcode.ZcodeRuntimeState;
 
 /**
- * ZCode 入口页：确认共享环境可用、运行时就绪、3030 页面真的能访问，然后进入 ZCode 自己的页面。
+ * ZCode 入口页：把运行时状态显示出来。
  *
- * <p>刻意不碰 DSH 的启动目标与页面路由：ZCode 是并行的第二个工作台，互不影响。所有重活都在
- * 后台线程，主线程只更新这一个页面的文案，失败时把真实输出原样展示，不吞错误。
+ * <p>页面本身不判断进程、不记 PID、不自己起服务：所有动作都交给 {@link ZcodeRuntimeManager}，
+ * 它才是唯一权威。这里只做三件事——显示状态、触发操作、就绪后打开 ZCode 自己的页面。
+ * 关掉本页不会停服务。
  */
 public final class ZcodeActivity extends Activity {
-
-  /** 与 ZcodeRuntime 共用的端口；ZcodeWebActivity 直接指向它。 */
-  static final int PORT = 3030;
 
   private final Handler main = new Handler(Looper.getMainLooper());
   private TextView status;
   private TextView detail;
   private ProgressBar bar;
   private Button retry;
-  private volatile boolean working;
+  private Button repair;
+  private Button stop;
+
+  private ZcodeRuntimeManager runtime;
+  private boolean opened;
+  private boolean listenerAttached;
+
+  private final ZcodeRuntimeManager.Listener listener = this::onRuntimeState;
 
   public static Intent intent(Context ctx) {
     return new Intent(ctx, ZcodeActivity.class);
@@ -46,12 +53,23 @@ public final class ZcodeActivity extends Activity {
   protected void onCreate(Bundle saved) {
     super.onCreate(saved);
     setContentView(buildUi());
-    begin();
+    runtime = ZcodeRuntimeManager.from(this);
+    runtime.addListener(listener);
+    listenerAttached = true;
+    ZcodeRuntimeState state = runtime.state();
+    render(state, runtime.detail());
+    if (state == ZcodeRuntimeState.READY) {
+      openPage();
+    } else if (state == ZcodeRuntimeState.STOPPED) {
+      // 从入口进来就是"我要用 ZCode"；已在运行或已失败时不再自动重试，避免循环。
+      runtime.start();
+    }
   }
 
   @Override
   protected void onDestroy() {
-    working = false;
+    if (listenerAttached && runtime != null) runtime.removeListener(listener);
+    listenerAttached = false;
     super.onDestroy();
   }
 
@@ -98,8 +116,8 @@ public final class ZcodeActivity extends Activity {
 
     ScrollView scroll = new ScrollView(this);
     LinearLayout.LayoutParams scrollLp =
-        new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160));
-    scrollLp.topMargin = dp(14);
+        new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(140));
+    scrollLp.topMargin = dp(12);
     detail = new TextView(this);
     detail.setTextColor(Color.parseColor("#6F7885"));
     detail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -111,108 +129,105 @@ public final class ZcodeActivity extends Activity {
     retry = new Button(this);
     retry.setText(UiText.choose("重试", "Retry"));
     retry.setVisibility(View.GONE);
-    retry.setOnClickListener(v -> begin());
-    LinearLayout.LayoutParams rLp =
-        new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-    rLp.topMargin = dp(12);
+    retry.setOnClickListener(v -> runtime.start());
+    LinearLayout.LayoutParams rLp = wrap();
+    rLp.topMargin = dp(10);
     root.addView(retry, rLp);
+
+    repair = new Button(this);
+    repair.setText(UiText.choose("修复运行时", "Repair runtime"));
+    repair.setVisibility(View.GONE);
+    repair.setOnClickListener(
+        v -> {
+          detail.setVisibility(View.VISIBLE);
+          detail.setText(
+              UiText.choose(
+                  "正在修复；失败时保留原有可用安装。", "Repairing; a working install is kept if this fails."));
+          runtime.repair();
+        });
+    LinearLayout.LayoutParams repairLp = wrap();
+    repairLp.topMargin = dp(4);
+    root.addView(repair, repairLp);
+
+    stop = new Button(this);
+    stop.setText(UiText.choose("停止 ZCode 服务", "Stop ZCode service"));
+    stop.setVisibility(View.GONE);
+    stop.setOnClickListener(v -> runtime.stop());
+    LinearLayout.LayoutParams stopLp = wrap();
+    stopLp.topMargin = dp(4);
+    root.addView(stop, stopLp);
 
     return root;
   }
 
-  private void begin() {
-    if (working) return;
-    working = true;
-    runOnUiThread(
-        () -> {
-          bar.setVisibility(View.VISIBLE);
-          retry.setVisibility(View.GONE);
-          detail.setVisibility(View.GONE);
-          status.setText(
-              UiText.choose("正在检查共享 Ubuntu 环境…", "Checking the shared Ubuntu environment…"));
-        });
-    new Thread(
-            () -> {
-              // 顺序固定：先确认共享 Guest 可用、没有并发维护，再谈安装和启动。
-              // 以前是"装完、启动完才发现 Guest 不可用"，用户白等几分钟才看到错误。
-              String blocker = environmentBlocker();
-              if (blocker != null) {
-                fail(blocker);
-                working = false;
-                return;
-              }
-              status(UiText.choose("环境就绪，正在准备 ZCode…", "Environment ready. Preparing ZCode…"));
-              String log = ZcodeRuntime.prepare(this, stage -> status(stage));
-              if (!isFinishing() && !isDestroyed()) {
-                if (log == null) {
-                  status(UiText.choose("正在打开 ZCode…", "Opening ZCode…"));
-                  startActivity(ZcodeWebActivity.intent(this));
-                  finish();
-                } else {
-                  fail(log);
-                }
-              }
-              working = false;
-            },
-            "zcode-bringup")
-        .start();
-  }
-
-  /**
-   * 返回阻断原因；null 表示可以继续。
-   *
-   * <p>只看共享 Guest 的状态，不看 DSH 的聊天 Web 服务：ZCode 依赖的是环境，不是 DSH 的
-   * 页面身份。维护进行中也不允许并发启动，避免和备份/升级抢同一套 rootfs。
-   */
-  private String environmentBlocker() {
-    try {
-      com.deepseekharness.app.runtime.ProotBootstrap boot =
-          new com.deepseekharness.app.runtime.ProotBootstrap(this, false);
-      if (!boot.isEnvironmentInstalled() || !boot.isEnvironmentReady()) {
-        return UiText.choose(
-            "共享 Ubuntu 环境还没有准备好。请先回到首页启动一次 DeepSeek，等基础环境安装完成后再打开 ZCode。",
-            "The shared Ubuntu environment is not ready. Start DeepSeek once on the home screen, wait for it to install, then open ZCode again.");
-      }
-      if (com.deepseekharness.app.core.MaintenanceCoordinator.isEnvironmentTaskBusy()) {
-        return UiText.choose(
-            "基础环境正在维护（安装、备份或升级），暂时不能启动 ZCode。请等这次维护结束后重试。",
-            "The base environment is being maintained. Wait for it to finish, then retry.");
-      }
-      if (com.deepseekharness.app.core.EnvironmentAccess.needsRecovery(
-          com.deepseekharness.app.core.HarnessController.get(this))) {
-        return UiText.choose(
-            "DSH 的运行环境需要恢复。请先回到首页完成一次环境恢复，再打开 ZCode。",
-            "The DSH runtime needs recovery. Finish a recovery on the home screen, then open ZCode.");
-      }
-    } catch (Throwable unknown) {
-      // 取不到状态时不阻断用户：真正的原因会由下面的启动日志原样报出来。
-      return null;
-    }
-    return null;
-  }
-
-  private void status(String text) {
+  private void onRuntimeState(
+      ZcodeRuntimeState previous, ZcodeRuntimeState state, String stateDetail) {
     main.post(
         () -> {
-          if (status != null) status.setText(text);
+          if (isFinishing() || isDestroyed()) return;
+          render(state, stateDetail);
+          if (state == ZcodeRuntimeState.READY) openPage();
         });
   }
 
-  private void fail(String output) {
-    main.post(
-        () -> {
-          bar.setVisibility(View.GONE);
-          status.setText(UiText.choose("ZCode 没有启动成功", "ZCode failed to start"));
-          detail.setText(output);
-          detail.setVisibility(View.VISIBLE);
-          retry.setVisibility(View.VISIBLE);
-        });
+  private void render(ZcodeRuntimeState state, String stateDetail) {
+    if (status == null) return;
+    bar.setVisibility(state.isBusy() ? View.VISIBLE : View.GONE);
+    status.setText(label(state));
+    boolean hasDetail =
+        stateDetail != null
+            && !stateDetail.isEmpty()
+            && (state == ZcodeRuntimeState.FAILED || state == ZcodeRuntimeState.DEGRADED);
+    detail.setVisibility(hasDetail ? View.VISIBLE : View.GONE);
+    if (hasDetail) detail.setText(stateDetail);
+    retry.setVisibility(
+        state == ZcodeRuntimeState.FAILED || state == ZcodeRuntimeState.DEGRADED
+            ? View.VISIBLE
+            : View.GONE);
+    repair.setVisibility(state == ZcodeRuntimeState.FAILED ? View.VISIBLE : View.GONE);
+    stop.setVisibility(
+        state == ZcodeRuntimeState.READY
+                || state == ZcodeRuntimeState.DEGRADED
+                || state == ZcodeRuntimeState.FAILED
+            ? View.VISIBLE
+            : View.GONE);
+    stop.setEnabled(state != ZcodeRuntimeState.STOPPING);
+  }
+
+  private String label(ZcodeRuntimeState state) {
+    return switch (state) {
+      case STOPPED -> UiText.choose("ZCode 服务已停止", "ZCode service is stopped");
+      case CHECKING_GUEST ->
+          UiText.choose("正在检查共享 Ubuntu 环境…", "Checking the shared Ubuntu environment…");
+      case INSTALLING ->
+          UiText.choose("正在安装或修复 ZCode 运行时…", "Installing or repairing the ZCode runtime…");
+      case STARTING -> UiText.choose("正在启动 ZCode…", "Starting ZCode…");
+      case VERIFYING -> UiText.choose("正在验证进程身份与页面…", "Verifying process identity and page…");
+      case READY -> UiText.choose("服务已就绪，正在打开 ZCode…", "Ready. Opening ZCode…");
+      case DEGRADED ->
+          UiText.choose(
+              "ZCode 服务存在，但没有通过完整健康检查。",
+              "ZCode is running but did not pass the full health check.");
+      case STOPPING -> UiText.choose("正在停止 ZCode 服务…", "Stopping the ZCode service…");
+      case FAILED -> UiText.choose("ZCode 没有启动成功", "ZCode failed to start");
+    };
+  }
+
+  private void openPage() {
+    if (opened) return;
+    opened = true;
+    startActivity(ZcodeWebActivity.intent(this));
+    finish();
   }
 
   private LinearLayout.LayoutParams matchWrap() {
     return new LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+  }
+
+  private LinearLayout.LayoutParams wrap() {
+    return new LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
   }
 
   private int dp(int value) {

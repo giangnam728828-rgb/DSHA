@@ -95,6 +95,9 @@ public class DshaApp extends Application
   private final com.deepseekharness.app.util.ApplicationOwner<
           com.deepseekharness.app.data.PortableSettings>
       portableSettingsOwner = new com.deepseekharness.app.util.ApplicationOwner<>();
+  private final com.deepseekharness.app.util.ApplicationOwner<
+          com.deepseekharness.app.zcode.ZcodeRuntimeManager>
+      zcodeRuntimeOwner = new com.deepseekharness.app.util.ApplicationOwner<>();
 
   public com.deepseekharness.app.core.BackupTask backupTask() {
     return backupOwner.get(() -> new com.deepseekharness.app.core.BackupTask(this));
@@ -121,6 +124,11 @@ public class DshaApp extends Application
   public com.deepseekharness.app.vscreen.VirtualScreenManager virtualScreenManager() {
     return virtualScreenOwner.get(
         () -> new com.deepseekharness.app.vscreen.VirtualScreenManager(this));
+  }
+
+  /** ZCode 的运行时状态独立于任何 Activity；页面销毁不会停服务。 */
+  public com.deepseekharness.app.zcode.ZcodeRuntimeManager zcodeRuntime() {
+    return zcodeRuntimeOwner.get(() -> new com.deepseekharness.app.zcode.ZcodeRuntimeManager(this));
   }
 
   @Override
