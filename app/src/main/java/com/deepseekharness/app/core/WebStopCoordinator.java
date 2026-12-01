@@ -36,6 +36,15 @@ public final class WebStopCoordinator {
     public boolean stopped() {
       return status == Status.STOPPED;
     }
+
+    /**
+     * 退出尚未确认：普通停止已请求过，但没有拿到进程退出证据。
+     *
+     * <p>只有这种结果才允许准备强制结束候选；取消、失败与已停止都不升级。
+     */
+    public boolean unconfirmedStop() {
+      return status == Status.UNCONFIRMED;
+    }
   }
 
   interface Ports {

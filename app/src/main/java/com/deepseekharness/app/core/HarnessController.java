@@ -1,7 +1,6 @@
 package com.deepseekharness.app.core;
 
 import android.content.Context;
-import android.util.Log;
 import com.deepseekharness.app.DshaApp;
 import com.deepseekharness.app.runtime.ProotBootstrap;
 import com.deepseekharness.app.runtime.RuntimeHostPorts;
@@ -98,14 +97,16 @@ public class HarnessController {
     web.requestWebSessionRecheck(completed);
   }
 
-  public boolean isWebSessionRetained(
-      com.deepseekharness.app.util.PreviewPageSession.Identity expected) {
-    return web.isWebSessionRetained(expected);
+  public boolean isWebSessionRetained(com.deepseekharness.app.util.PreviewPageSession.Identity id) {
+    return web.isWebSessionRetained(id);
   }
 
-  public boolean isWebSessionExited(
-      com.deepseekharness.app.util.PreviewPageSession.Identity expected) {
-    return web.isWebSessionExited(expected);
+  public boolean isWebSessionExited(com.deepseekharness.app.util.PreviewPageSession.Identity id) {
+    return web.isWebSessionExited(id);
+  }
+
+  public String stopProgressText() {
+    return web.stopProgressText();
   }
 
   public boolean isWebStoppedForMaintenance() throws IOException {
@@ -294,6 +295,6 @@ public class HarnessController {
   }
 
   public void logActivity(String value) {
-    Log.i("DSHA", value == null ? "" : value);
+    android.util.Log.i("DSHA", value == null ? "" : value);
   }
 }

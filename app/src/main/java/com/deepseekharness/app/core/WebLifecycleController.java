@@ -34,6 +34,9 @@ final class WebLifecycleController {
   private final java.util.concurrent.ConcurrentHashMap<Long, WebRun> webRuns;
   private final com.deepseekharness.app.runtime.StoredWebSession storedSession;
 
+  /** 本轮停止开始时刻；只用于把"还在等什么"显示成已用秒数，不参与判定。 */
+  private volatile long stopBeganElapsedMs;
+
   static final class WebRun {
     final long generation;
     final String instanceId;
@@ -1686,6 +1689,7 @@ final class WebLifecycleController {
               ? lifecycle.beginStop()
               : state.startProtection.beginInternalStop(protection);
       if (generation < 0) return null;
+      stopBeganElapsedMs = android.os.SystemClock.elapsedRealtime();
       state.diagnostics.completed(previous, "stopped", "");
       state.lastStopError = "";
       // 新的停止意图优先：已确认退出的提示与待续接的启动都不再适用于这一代。
@@ -1838,6 +1842,23 @@ final class WebLifecycleController {
 
   public boolean isStopping() {
     return lifecycle.isStopping();
+  }
+
+  /**
+   * 停止阶段的可读进度：只有停止中才返回内容，其它状态返回空串。
+   *
+   * <p>只解释"已经等了多久"，不报告子阶段。停止的真实结论仍由
+   * {@link WebStopCoordinator.Result} 给出。
+   */
+  public String stopProgressText() {
+    if (!lifecycle.isStopping()) return "";
+    long began = stopBeganElapsedMs;
+    if (began <= 0) return com.deepseekharness.app.util.UiText.text("停止中…");
+    long seconds = Math.max(0, android.os.SystemClock.elapsedRealtime() - began) / 1000;
+    return String.format(
+        java.util.Locale.ROOT,
+        com.deepseekharness.app.util.UiText.choose("停止中… 已用 %s 秒", "Stopping… %s s elapsed"),
+        seconds);
   }
 
   public boolean isUserStopped() {
