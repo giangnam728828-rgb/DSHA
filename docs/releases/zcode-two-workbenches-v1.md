@@ -81,7 +81,8 @@ DeepSeek Harness 的任何现有行为。
 
 - 基线 `4099d0e` 自身缺少 `WebStopBudget`、`WebForceStopText` 与
   `HarnessController.stopProgressText()`、`Result.unconfirmedStop()`，`LaunchFragment.java`
-  因此编译不过；该问题与本阶段改动无关，也不在本阶段修复。
+  因此编译不过；本阶段未修复，已在第三阶段前作为基线修复补齐（不改变停止判定），见
+  [ZCode 运行时与原生整合](zcode-runtime-and-native-v1.md)。
 - 完整 APK 需要 `dsh-runtime.bin`、`offline-rootfs.bin`、`pnpm-runtime.bin` 等大归档，
   源码检出不含这些文件，本地只能做到 Java 编译与脚本级验证。
 - OAuth 在 ZCode Web 模式下本身以服务端轮询完成，未在真机验证完整登录链路。
