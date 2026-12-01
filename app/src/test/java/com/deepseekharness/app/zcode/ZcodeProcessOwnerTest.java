@@ -159,6 +159,45 @@ public final class ZcodeProcessOwnerTest {
   }
 
   @Test
+  public void stopOwnedTerminatesOnlyTheHeldProcess() throws Exception {
+    Recorder recorder = new Recorder();
+    build(recorder);
+    ZcodeFakeProcess process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    assertEquals(ZcodeProcessOwner.Start.STARTED, owner.start(() -> process));
+
+    ZcodeProcessOwner.StopResult result = owner.stopOwned(2_000L);
+    assertTrue(result.confirmed());
+    assertEquals(ZcodeProcessOwner.StopStatus.STOPPED, result.status());
+    assertTrue(process.destroyed());
+    assertFalse(process.isAlive());
+    assertFalse(owner.alive());
+    // 退出被标记为预期，缓冲线程不会把它当成崩溃上报。
+    assertTrue(recorder.awaitExit());
+    assertTrue(recorder.exit.get().expected());
+  }
+
+  @Test
+  public void stopOwnedWithNoProcessIsAlreadyGone() {
+    Recorder recorder = new Recorder();
+    build(recorder);
+    ZcodeProcessOwner.StopResult result = owner.stopOwned(1_000L);
+    assertTrue(result.confirmed());
+    assertEquals(ZcodeProcessOwner.StopStatus.ALREADY_GONE, result.status());
+  }
+
+  @Test
+  public void holdsValidProcessReflectsOwnershipOnly() {
+    Recorder recorder = new Recorder();
+    build(recorder);
+    assertFalse(owner.holdsValidProcess());
+    ZcodeFakeProcess process = new ZcodeFakeProcess();
+    owner.start(() -> process);
+    assertTrue(owner.holdsValidProcess());
+    process.exit(1);
+    assertFalse(owner.holdsValidProcess());
+  }
+
+  @Test
   public void outputStaysBoundedAndRedacted() throws Exception {
     Recorder recorder = new Recorder();
     build(recorder);

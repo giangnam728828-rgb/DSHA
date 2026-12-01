@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.TimeUnit;
 
 /**
  * ZCode Node 服务的长期进程所有者。
@@ -72,6 +73,28 @@ public final class ZcodeProcessOwner {
     STARTED,
     ALREADY_RUNNING,
     FAILED
+  }
+
+  /**
+   * 有界停止自有进程的结果。
+   *
+   * <p>只描述"Java 持有的确切 Process"是否退出；Guest 端口与 HTTP 是否随之关闭由
+   * {@link ZcodeRuntimeManager} 另行复核。绝不通过 PID 或端口去杀别的进程。
+   */
+  public enum StopStatus {
+    STOPPED,
+    ALREADY_GONE,
+    TIMEOUT
+  }
+
+  public record StopResult(StopStatus status, long waitedMs, int exitCode) {
+    public boolean confirmed() {
+      return status == StopStatus.STOPPED || status == StopStatus.ALREADY_GONE;
+    }
+
+    public String describe() {
+      return "status=" + status + " waited=" + waitedMs + "ms exit=" + exitCode;
+    }
   }
 
   /** 保留的最后若干行输出；够定位启动错误，又不会把整段运行日志留在内存里。 */
@@ -183,11 +206,69 @@ public final class ZcodeProcessOwner {
     release();
   }
 
+  /**
+   * 有界停止"当前持有的确切 Process"：先请求正常终止，超时才对同一个对象强制终止。
+   *
+   * <p>停止前把当前代次标记为 expected，避免监控线程把自己的停止当成崩溃事件上报。整个过程中只操作
+   * {@link #process} 指向的这一个 Process，绝不按 PID、进程名或端口查找/杀死别的进程。方法返回时进程
+   * 句柄已确认退出（或明确报 TIMEOUT）；端口与页面是否随之关闭由调用方在 Guest 侧复核。
+   *
+   * @param timeoutMs 正常终止与强制终止各自等待的上限（至少 1ms）
+   */
+  public StopResult stopOwned(long timeoutMs) {
+    Process target;
+    long current;
+    synchronized (lock) {
+      target = process;
+      current = generation;
+      if (target == null || !target.isAlive()) {
+        return new StopResult(StopStatus.ALREADY_GONE, 0L, -1);
+      }
+      expectedGeneration = current;
+    }
+    long startedAt = nowMs();
+    target.destroy();
+    long wait = Math.max(1L, timeoutMs);
+    if (!awaitExit(target, wait)) {
+      // 只对同一个已持有的 Process 强制终止，不扩大到任何第三方进程。
+      target.destroyForcibly();
+      if (!awaitExit(target, wait)) {
+        return new StopResult(StopStatus.TIMEOUT, Math.max(0L, nowMs() - startedAt), -1);
+      }
+    }
+    long waited = Math.max(0L, nowMs() - startedAt);
+    Exit exit = lastExit();
+    int code = exit != null && exit.generation() == current ? exit.code() : -1;
+    return new StopResult(StopStatus.STOPPED, waited, code);
+  }
+
+  private static boolean awaitExit(Process target, long timeoutMs) {
+    try {
+      return target.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return !target.isAlive();
+    }
+  }
+
   // ------------------------------------------------------------------ 观测
 
   public boolean alive() {
     synchronized (lock) {
       return process != null && process.isAlive();
+    }
+  }
+
+  /**
+   * 当前代次是否被本对象有效持有：进程存活，且没有收到这一代的非预期退出事件。
+   *
+   * <p>这是"自有进程身份凭证"的判定依据。仅看端口、HTTP 200 或 PID 文件都不足以认定服务属于本 App；
+   * 只有这条由 Java 直接持有的句柄链才算数。
+   */
+  public boolean holdsValidProcess() {
+    synchronized (lock) {
+      if (process == null || !process.isAlive()) return false;
+      return lastExit == null || lastExit.generation() != generation || lastExit.expected();
     }
   }
 

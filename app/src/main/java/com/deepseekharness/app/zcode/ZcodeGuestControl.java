@@ -26,12 +26,24 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@link #launchService()} 用于 Node Web 服务：<b>不</b>经过这里的超时逻辑，直接把 proot 进程
  *       交给 {@link ZcodeProcessOwner}。用它执行 {@code waitFor} 加超时强杀等于把服务打死。
  * </ul>
+ *
+ * <p><b>运行模式统一</b>：所有 ZCode Guest 操作（launchService / inspect / install / start / stop /
+ * probe / checkpoint / releaseCheckpoint）都经 {@link #newZcodeBootstrap()} 构造，强制使用 PRoot。
+ * ZCode 的进程生命周期依赖 PRoot 的 {@code --kill-on-exit} 语义：启动器退出即收走容器内 tracee，
+ * 这样 {@link ZcodeProcessOwner} 持有的前台进程才能成为可靠的所有权凭证。全局 {@code settings.proroot}
+ * 与 DSH 的 RuntimeExecution 不受影响，这里只决定"本次 ZCode Guest 调用"用哪种运行时。
  */
 public final class ZcodeGuestControl implements ZcodeControl {
 
   static final String HOME = "/root/.zcode-cli";
   static final String START_SCRIPT = "zcode-start.sh";
   static final String INSTALL_SCRIPT = "zcode-install.sh";
+
+  /**
+   * ZCode 所有 Guest 操作固定强制 PRoot。用常量而非读取全局设置：{@code settings.proroot} 无论开或关，
+   * 都不改变 ZCode 的运行方式，也不会把用户偏好写回。单元测试据此断言"Proroot 配置不影响 ZCode"。
+   */
+  static final boolean ZCODE_FORCE_PROOT = true;
 
   /** 控制进程被强杀后，等待它真正结束的上限；确认不了就明确报出来，不假装干净。 */
   private static final long TERMINATION_WAIT_MS = TimeUnit.SECONDS.toMillis(5);
@@ -47,6 +59,17 @@ public final class ZcodeGuestControl implements ZcodeControl {
 
   public ZcodeGuestControl(Context context) {
     this.context = context.getApplicationContext();
+  }
+
+  /**
+   * ZCode 专属运行时入口：强制 PRoot，不改变用户保存的模式，也不改 DSH 的全局设置。
+   *
+   * <p>第二个参数 {@code true} 只传给本次 ZCode Guest 调用，让它绕过 RuntimeExecution 里
+   * "proroot 优先"的选择逻辑。这样 ZCode 的启动、探测与停止始终处在同一套带 {@code
+   * --kill-on-exit} 的进程管理机制下，不会一边按 PRoot 语义持有前台进程、一边按 Proroot 语义管理它。
+   */
+  private ProotBootstrap newZcodeBootstrap() {
+    return new ProotBootstrap(context, ZCODE_FORCE_PROOT);
   }
 
   @Override
@@ -85,7 +108,7 @@ public final class ZcodeGuestControl implements ZcodeControl {
    */
   @Override
   public Process launchService() throws IOException {
-    ProotBootstrap boot = new ProotBootstrap(context, false);
+    ProotBootstrap boot = newZcodeBootstrap();
     return boot.execRootfs(serveCommand(readAsset(START_SCRIPT)), Map.of());
   }
 
@@ -160,7 +183,7 @@ public final class ZcodeGuestControl implements ZcodeControl {
    */
   private CommandResult exec(String command, long timeoutMs) throws IOException {
     long startedAt = System.nanoTime();
-    ProotBootstrap boot = new ProotBootstrap(context, false);
+    ProotBootstrap boot = newZcodeBootstrap();
     Process process = boot.execRootfs(command, Map.of());
     StringBuilder output = new StringBuilder();
     Thread reader =

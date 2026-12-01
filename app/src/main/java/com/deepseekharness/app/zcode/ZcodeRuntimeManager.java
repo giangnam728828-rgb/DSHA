@@ -81,7 +81,13 @@ public final class ZcodeRuntimeManager {
       String appError,
       boolean appMarker,
       String appAsset,
-      String processState) {
+      String processState,
+      String identitySource) {
+
+    /** 身份凭证来源：Java 持有的进程句柄，还是 Guest 侧完整进程身份。 */
+    public static final String JAVA_OWNED = "JAVA_OWNED";
+    public static final String GUEST_VERIFIED = "GUEST_VERIFIED";
+    public static final String UNCONFIRMED = "UNCONFIRMED";
 
     /** 一行诊断；不含页面正文、token 或 cookie。 */
     public String describe() {
@@ -95,7 +101,8 @@ public final class ZcodeRuntimeManager {
       text.append(" marker=").append(appMarker ? 1 : 0);
       text.append(" asset=").append(appAsset);
       if (!appError.isEmpty()) text.append(" err=").append(appError);
-      text.append("] proc[").append(processState).append(']');
+      text.append("] identity=").append(identitySource);
+      text.append(" proc[").append(processState).append(']');
       return text.toString();
     }
   }
@@ -441,6 +448,16 @@ public final class ZcodeRuntimeManager {
 
   private void runStart(String trigger, boolean forceInstall) {
     log.event("START_BEGIN", trigger);
+
+    // P0-2：启动前先问"当前 App 是否已经持有 ZCode 进程"。
+    // 已持有且仍在服务时，重试只是复核当前实例：不再执行 Guest start 预检查、不创建第二个 Node、
+    // 也不把属于自己的 3030 误判成外部端口冲突。只有尚未持有（或强制重装）才走完整启动流程。
+    if (!forceInstall && state().isServing() && locallyOwned()) {
+      log.event("OWNED_PROCESS_RECHECK", "gen=" + owner.generation() + " " + owner.describe());
+      verifyServing("owned-recheck", false);
+      return;
+    }
+
     transition(ZcodeRuntimeState.CHECKING_GUEST, "guest");
     String blocker = gate.blocker();
     if (blocker != null) {
@@ -601,13 +618,36 @@ public final class ZcodeRuntimeManager {
     }
   }
 
+  /**
+   * 判断"当前服务是否由本 App 启动并持续持有"。
+   *
+   * <p>这是自有进程的可信身份凭证：Java 确实 launch 过、ProcessOwner 仍持有确切 Process、当前代次没有
+   * 非预期退出。它是独立于 Guest PID 的第二条证据来源，仅凭端口、HTTP 200 或 PID 文件都不能得出。
+   */
+  private boolean locallyOwned() {
+    return ownsService && owner.holdsValidProcess();
+  }
+
   /** 身份与页面必须同时成立才 READY；只有一边成立是 DEGRADED，两边都不成立是 FAILED。 */
   private void verifyServing(String contextOutput, boolean timedOut) {
     ZcodeControl.CommandResult probed = command(control::probe);
     String probeOutput = probed == null ? "" : probed.output();
     GuestFacts guest = GuestFacts.parse(probeOutput);
     ZcodeProcessIdentity current = ZcodeProcessIdentity.parse(probeOutput);
-    boolean identityOk = current != null && current.isZcode(PORT, HOME);
+
+    // P0-1：两种服务所有权状态，凭证来源不同，绝不共用同一个身份判断条件。
+    //  OWNED_PROCESS   —— 本 App 通过 ProcessOwner 启动并持有：以 Java 的确切进程句柄为身份凭证，
+    //                     即使 Guest PID 解析失败（pid=0）也不判为身份不明。
+    //  EXTERNAL_PROCESS —— 本 App 没有持有句柄：必须要求 Guest 侧 PID + 出生时刻 + 工作目录 + 命令行
+    //                     完整核验，不能因为 HTTP 200 就认领未知进程。
+    boolean owned = locallyOwned();
+    boolean guestIdentityOk = current != null && current.isZcode(PORT, HOME);
+    boolean identityOk = owned || guestIdentityOk;
+    String identitySource =
+        owned
+            ? Diagnostics.JAVA_OWNED
+            : (guestIdentityOk ? Diagnostics.GUEST_VERIFIED : Diagnostics.UNCONFIRMED);
+
     AppFacts app = appFacts();
     Diagnostics snapshot =
         new Diagnostics(
@@ -621,27 +661,41 @@ public final class ZcodeRuntimeManager {
             app.healthy() ? "" : app.error(),
             app.marker(),
             app.asset(),
-            processState());
+            processState(owned),
+            identitySource);
     synchronized (lock) {
       diagnostics = snapshot;
-      identity = identityOk ? current : null;
+      // 身份快照只记录 Guest 侧核验通过的进程；自有进程即使 pid=0，identity 也为 null，
+      // 但 identitySource=JAVA_OWNED 明确此时所有权来自 Java 句柄。
+      identity = guestIdentityOk ? current : null;
     }
     boolean processOk = !ownsService || owner.alive();
+
+    // READY：自有进程和 Guest 完整身份都是合法凭证，但双侧健康检查一律不能省。
     if (identityOk && guest.portOpen() && guest.pageOk() && app.healthy() && processOk) {
       synchronized (lock) {
         recoveryAttempts = 0;
         nextRecoveryAtMs = 0;
       }
       transition(ZcodeRuntimeState.READY, "ready");
-      log.event("READY", current.describe());
+      log.event(
+          "READY",
+          "identity="
+              + identitySource
+              + " guest_pid="
+              + (guest.pid() > 0 ? guest.pid() : "unavailable")
+              + " "
+              + (owned ? owner.describe() : (current == null ? "no-guest-identity" : current.describe())));
       return;
     }
-    if (identityOk && guest.pageOk() && app.healthy() && !processOk) {
+    if (guestIdentityOk && guest.pageOk() && app.healthy() && !processOk) {
       fail("PROCESS_EXITED", "page-ok-but-process-gone " + snapshot.describe());
       return;
     }
     String budget = timedOut ? " timeout=" + readyTimeoutMs + "ms" : "";
-    if (identityOk || guest.portOpen() || app.marker()) {
+    // "有响应证据"用 Guest 侧事实判断，不受 owned 凭证影响：自有进程身份有效不等于页面健康。
+    // 否则任何失败都会被 owned 折叠成 DEGRADED，丢失 HEALTH_TIMEOUT / HEALTH_FAILED 的区分。
+    if (guestIdentityOk || guest.portOpen() || app.marker() || app.status() > 0) {
       String reason;
       if (!identityOk) {
         reason = "IDENTITY_UNCONFIRMED";
@@ -691,15 +745,58 @@ public final class ZcodeRuntimeManager {
     }
   }
 
+  /** 停止自己持有的进程时，给正常终止与强制终止各自的有界等待。 */
+  static final long OWNED_STOP_TIMEOUT_MS = 5_000L;
+
   /**
    * 停止服务并复核，但不改变对外状态。
    *
    * <p>"脚本说停了"不算数：还要端口关闭、页面不可达。停止未确认时调用方不得继续替换安装目录。
+   * 按所有权分两条互斥路径：
+   *
+   * <ul>
+   *   <li>OWNED_PROCESS —— 本 App 持有确切 Process：只对这个句柄做有界停止，不依赖 Guest 身份；
+   *   <li>EXTERNAL_PROCESS —— 没有句柄：仍走 Guest 侧完整身份核验后再发信号，身份不明就拒绝。
+   * </ul>
    */
   private StopReport stopService() {
     if (state() == ZcodeRuntimeState.STOPPED && !owner.alive()) {
       return new StopReport(StopOutcome.ALREADY_STOPPED, "stopped");
     }
+    return locallyOwned() ? stopOwnedService() : stopExternalService();
+  }
+
+  /**
+   * OWNED_PROCESS 停止：对 Java 已持有的确切 Process 做有界停止，再复核 Guest 端口与 HTTP。
+   *
+   * <p>ProcessOwner 的强制终止只针对它自己持有的那个 proot 进程，不会扩展成按 PID 或端口杀别的进程。
+   * 如果 proot 退出后端口仍开放或页面仍可达，说明有别的进程接管，进入 STOP_UNCONFIRMED：既不杀未知
+   * 进程，也不清理安装目录。
+   */
+  private StopReport stopOwnedService() {
+    ZcodeProcessOwner.StopResult stopped = owner.stopOwned(OWNED_STOP_TIMEOUT_MS);
+    if (!stopped.confirmed()) {
+      return new StopReport(StopOutcome.STOP_UNCONFIRMED, "owned-stop " + stopped.describe());
+    }
+    ZcodeControl.CommandResult probed = command(control::probe);
+    if (probed == null) return new StopReport(StopOutcome.STOP_UNCONFIRMED, "owned-probe-exception");
+    boolean portOpen = "1".equals(token(probed.output(), "ZCODE_PORT_OPEN"));
+    ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
+    if (portOpen || health.healthy()) {
+      return new StopReport(
+          StopOutcome.STOP_UNCONFIRMED,
+          "owned-exit-but-busy port_open=" + (portOpen ? 1 : 0) + " " + health.summary());
+    }
+    owner.release();
+    ownsService = false;
+    return new StopReport(StopOutcome.STOP_CONFIRMED, "owned-stop " + stopped.describe());
+  }
+
+  /**
+   * EXTERNAL_PROCESS 停止：没有 Java 句柄时，仍由 Guest 脚本按 PID + 出生时刻 + 工作目录 + 命令行
+   * 核验身份后再发信号；身份不明一律拒绝，不放宽外部进程的安全保护。
+   */
+  private StopReport stopExternalService() {
     owner.expectExit();
     ZcodeControl.CommandResult stopped = command(control::stop);
     if (stopped == null) return new StopReport(StopOutcome.STOP_FAILED, "exception");
@@ -826,6 +923,11 @@ public final class ZcodeRuntimeManager {
     runStart("recovery", false);
   }
 
+  /** 包级测试入口：注入一次退出事件，用于验证代次隔离与迟到事件不会误伤新实例。 */
+  void handleServiceExitForTest(ZcodeProcessOwner.Exit exit) {
+    handleServiceExit(exit);
+  }
+
   /** 进程退出事件：只负责把事实搬回状态机，真正的恢复走有界恢复预算。 */
   private void handleServiceExit(ZcodeProcessOwner.Exit exit) {
     if (exit == null) return;
@@ -921,7 +1023,11 @@ public final class ZcodeRuntimeManager {
   }
 
   private String processState() {
-    return ownsService ? owner.describe() : "external " + owner.describe();
+    return processState(locallyOwned());
+  }
+
+  private String processState(boolean owned) {
+    return owned ? owner.describe() : "external " + owner.describe();
   }
 
   private static long nowMs() {

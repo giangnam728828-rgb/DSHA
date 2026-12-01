@@ -231,19 +231,21 @@ public final class ZcodeRuntimeManagerTest {
   @Test
   public void concurrentStopClicksShareOneStop() throws Exception {
     Control control = new Control();
-    control.process = new ZcodeFakeProcess();
+    ZcodeFakeProcess process = new ZcodeFakeProcess();
+    control.process = process;
     Http http = new Http();
     build(control, http, new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
     control.delayMs = 200;
-    control.stopResult = CommandResult.ok("STOPPED", 10);
     control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 0", 10);
     http.down = true;
     Future<?> first = manager.stop();
     Future<?> second = manager.stop();
     assertSame(first, second);
     first.get(10, TimeUnit.SECONDS);
-    assertEquals(1, count(control.calls, "stop"));
+    // V2：自有进程走 stopOwned，只销毁 Java 持有的确切句柄，不再依赖 Guest stop 命令。
+    assertTrue(process.destroyed());
+    assertEquals(0, count(control.calls, "stop"));
     assertEquals(ZcodeRuntimeState.STOPPED, manager.state());
   }
 
@@ -295,13 +297,15 @@ public final class ZcodeRuntimeManagerTest {
   @Test
   public void identityMismatchIsDegradedNotReady() throws Exception {
     Control control = new Control();
-    control.process = new ZcodeFakeProcess();
+    // 外部进程必须过完整的 Guest 身份核验；身份不匹配时不能认领，即使页面 HTTP 200。
+    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
     control.probeResult =
         CommandResult.ok(PROBE.replace("/root/.zcode-cli/package", "/root/dsh"), 5);
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
     assertEquals(ZcodeRuntimeState.DEGRADED, manager.state());
     assertTrue(manager.detail().contains("IDENTITY_UNCONFIRMED"));
+    assertEquals(0, count(control.calls, "launch"));
   }
 
   @Test
@@ -320,6 +324,8 @@ public final class ZcodeRuntimeManagerTest {
   @Test
   public void httpFailureWithoutAnyProcessFails() throws Exception {
     Control control = new Control();
+    // V2 用例 C：自有进程身份可信（Guest PID 无法解析），但 Guest 端口未开、App 502 时，
+    // 不认成外部端口冲突，而是给出独立的 Guest 健康检查失败原因并进入 DEGRADED。
     control.process = new ZcodeFakeProcess();
     control.probeResult =
         CommandResult.ok("ZCODE_PORT_OPEN 0\nZCODE_PAGE fail\nZCODE_PAGE_REASON HTTP 000", 5);
@@ -327,9 +333,11 @@ public final class ZcodeRuntimeManagerTest {
     http.status = 502;
     build(control, http, new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
-    assertEquals(ZcodeRuntimeState.FAILED, manager.state());
-    assertTrue(manager.detail().contains("HEALTH_FAILED"));
+    assertEquals(ZcodeRuntimeState.DEGRADED, manager.state());
+    assertTrue(manager.detail().contains("HEALTH_FAILED guest"));
     assertTrue(manager.detail().contains("guest[port=0"));
+    assertTrue(manager.detail().contains("identity=JAVA_OWNED"));
+    assertFalse(manager.detail().contains("PORT_CONFLICT"));
   }
 
   @Test
@@ -418,13 +426,16 @@ public final class ZcodeRuntimeManagerTest {
   @Test
   public void stopRefusedIsNotReportedAsStopped() throws Exception {
     Control control = new Control();
-    control.process = new ZcodeFakeProcess();
+    // 外部进程：复用一个已确认的 ZCode 实例，本 App 不持有句柄，停止必须走 Guest 身份核验。
+    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
     control.stopResult = CommandResult.failed("STOP_REFUSED IDENTITY_CHANGED", 25, 10);
     manager.stop().get(10, TimeUnit.SECONDS);
     assertEquals(ZcodeRuntimeState.FAILED, manager.state());
     assertTrue(manager.detail().contains("STOP_REFUSED"));
+    assertEquals(1, count(control.calls, "stop"));
+    assertEquals(0, count(control.calls, "launch"));
   }
 
   @Test
@@ -440,32 +451,36 @@ public final class ZcodeRuntimeManagerTest {
     assertTrue(manager.detail().contains("STOP_UNCONFIRMED"));
   }
 
-  /** 用例 E：停止时端口已被别的进程接手，不谎报已完全停止。 */
+  /** 用例 E：自有进程停止后端口仍被别的进程接手，不谎报已完全停止。 */
   @Test
   public void foreignProcessOnPortIsNeverReportedAsStopped() throws Exception {
     Control control = new Control();
-    control.process = new ZcodeFakeProcess();
+    ZcodeFakeProcess process = new ZcodeFakeProcess();
+    control.process = process;
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
-    control.stopResult = CommandResult.ok("STOPPED", 10);
     control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 1", 10);
     manager.stop().get(10, TimeUnit.SECONDS);
     assertEquals(ZcodeRuntimeState.FAILED, manager.state());
     assertTrue(manager.detail().contains("STOP_UNCONFIRMED"));
-    assertEquals(1, count(control.calls, "stop"));
+    // 自有句柄已销毁，但端口仍开：明确报未确认，且不调用 Guest stop 去杀接手者。
+    assertTrue(process.destroyed());
+    assertEquals(0, count(control.calls, "stop"));
   }
 
   @Test
   public void stopKillsNothingWhenIdentityCannotBeConfirmed() throws Exception {
     Control control = new Control();
-    control.process = new ZcodeFakeProcess();
+    // 外部进程身份不明：不持有句柄，Guest stop 拒绝，绝不按端口杀进程。
+    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
     control.stopResult = CommandResult.failed("STOP_REFUSED PORT_OCCUPIED_BY_OTHER", 25, 10);
     manager.stop().get(10, TimeUnit.SECONDS);
     assertEquals(ZcodeRuntimeState.FAILED, manager.state());
     assertTrue(manager.detail().contains("STOP_REFUSED"));
-    assertEquals(1, count(control.calls, "launch"));
+    assertEquals(1, count(control.calls, "stop"));
+    assertEquals(0, count(control.calls, "launch"));
   }
 
   // ------------------------------------------------------------------ 进程生命周期回归
@@ -711,6 +726,156 @@ public final class ZcodeRuntimeManagerTest {
     assertEquals(ZcodeRuntimeState.FAILED, manager.state());
     assertTrue(manager.detail().contains("PORT_CONFLICT"));
     assertEquals(0, count(control.calls, "install"));
+  }
+
+  // ------------------------------------------------------------------ V2：进程身份识别与重试
+
+  /** Guest 侧页面全健康，但 PID 无法解析（probe 没有身份行）。 */
+  private static final String PROBE_NO_PID =
+      "ZCODE_PORT_OPEN 1\n"
+          + "ZCODE_PAGE ok\n"
+          + "ZCODE_HTTP 200\n"
+          + "ZCODE_RECORD_PRESENT 0\n"
+          + "ZCODE_IDENTITY_STATUS NO_PROCESS_MATCH\n";
+
+  /** 用例 A：自有进程存活、Guest PID 不可用、页面全部健康 → READY，且身份标记为 Java 管理。 */
+  @Test
+  public void ownedProcessWithNoGuestPidBecomesReady() throws Exception {
+    Control control = new Control();
+    ZcodeFakeProcess process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.process = process;
+    control.probeResult = CommandResult.ok(PROBE_NO_PID, 5);
+    build(control, new Http(), new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+    assertEquals(1, count(control.calls, "launch"));
+    assertTrue(process.isAlive());
+    // 不报身份不明，保留 Guest PID 无法确认的诊断事实，标记所有权来自 Java 句柄。
+    assertFalse(manager.detail().contains("IDENTITY_UNCONFIRMED"));
+    String described = manager.diagnostics().describe();
+    assertTrue(described.contains("identity=JAVA_OWNED"));
+    assertTrue(described.contains("pid=0"));
+    assertEquals(ZcodeRuntimeManager.Diagnostics.JAVA_OWNED, manager.diagnostics().identitySource());
+    // 身份快照只记录 Guest 核验通过的进程；自有凭证下 identity 为 null 但状态仍 READY。
+    assertEquals(null, manager.identity());
+  }
+
+  /** 用例 B：自有进程存活时用户点重试 → 只复核当前实例，不启动第二个 Node。 */
+  @Test
+  public void retryWithOwnedProcessOnlyRechecks() throws Exception {
+    Control control = new Control();
+    control.process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.probeResult = CommandResult.ok(PROBE_NO_PID, 5);
+    build(control, new Http(), new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+
+    int startsBefore = count(control.calls, "start");
+    int launchesBefore = count(control.calls, "launch");
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+
+    assertEquals(startsBefore, count(control.calls, "start"));
+    assertEquals(launchesBefore, count(control.calls, "launch"));
+    assertEquals(1, count(control.calls, "launch"));
+    assertTrue(manager.diagnostics().describe().contains("identity=JAVA_OWNED"));
+  }
+
+  /** 用例 C：自有进程存活但 Guest 端口暂时不可访问 → 不判外部冲突、不重复启动、给出独立的 Guest 失败原因。 */
+  @Test
+  public void ownedProcessWithGuestPortDownIsNotPortConflict() throws Exception {
+    Control control = new Control();
+    control.process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.probeResult =
+        CommandResult.ok(
+            "ZCODE_PORT_OPEN 0\nZCODE_PAGE fail\nZCODE_PAGE_REASON HTTP 000\n"
+                + "ZCODE_RECORD_PRESENT 0\nZCODE_IDENTITY_STATUS NO_PROCESS_MATCH",
+            5);
+    Http http = new Http(); // App 侧仍健康（status 200）
+    build(control, http, new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+
+    assertEquals(ZcodeRuntimeState.DEGRADED, manager.state());
+    assertFalse(manager.detail().contains("PORT_CONFLICT"));
+    assertTrue(manager.detail().contains("HEALTH_FAILED guest"));
+    assertEquals(1, count(control.calls, "launch"));
+    assertEquals(0, count(control.calls, "stop"));
+  }
+
+  /** 用例 D：外部进程占用 3030 → PORT_CONFLICT，不复用、不启动、不杀外部进程。 */
+  @Test
+  public void externalProcessOnPortIsPortConflict() throws Exception {
+    Control control = new Control();
+    control.startResult =
+        CommandResult.failed(
+            "SERVER_PORT_OCCUPIED 3030 (unknown)\n端口已监听但不属于可确认的 ZCode 进程，拒绝重复启动",
+            24,
+            10);
+    build(control, new Http(), new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+
+    assertEquals(ZcodeRuntimeState.FAILED, manager.state());
+    assertTrue(manager.detail().contains("PORT_CONFLICT"));
+    assertEquals(0, count(control.calls, "launch"));
+    assertEquals(0, count(control.calls, "stop"));
+    assertEquals(null, manager.identity());
+  }
+
+  /** 用例 E：自有服务停止 → 只销毁自有 Process 句柄，确认退出，端口关闭后 STOPPED。 */
+  @Test
+  public void ownedProcessStopTerminatesOnlyOwnedHandle() throws Exception {
+    Control control = new Control();
+    ZcodeFakeProcess process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.process = process;
+    Http http = new Http();
+    build(control, http, new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+
+    // 进程被销毁后端口关闭、页面不可达。
+    control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 0", 10);
+    http.down = true;
+    manager.stop().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.STOPPED, manager.state());
+    assertTrue(process.destroyed());
+    assertFalse(process.isAlive());
+    // 自有停止不调用 Guest stop 脚本，不按端口/PID 杀别的进程。
+    assertEquals(0, count(control.calls, "stop"));
+  }
+
+  /** 用例 F：Proroot 配置不影响 ZCode —— ZCode 固定强制 PRoot，与全局设置无关。 */
+  @Test
+  public void zcodeUsesForcedProotRegardlessOfGlobalSetting() {
+    assertTrue(ZcodeGuestControl.ZCODE_FORCE_PROOT);
+    // forceProot 是常量，不读取也不写回任何全局运行模式。
+    // 若改为跟随 settings.proroot，这里会失败。
+  }
+
+  /** 用例 G：自有进程退出后迟到事件 —— 旧代次退出不能让新代次进入 FAILED，也不触发第二次恢复。 */
+  @Test
+  public void lateExitFromOldGenerationDoesNotFailNewGeneration() throws Exception {
+    Control control = new Control();
+    ZcodeFakeProcess first = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.process = first;
+    build(control, new Http(), new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+
+    // 第一代已起（代次 1），此时送达一个更早代次（gen=0）的"迟到"非预期退出事件。
+    // 代次守卫必须丢弃它：不把当前 READY 实例判死，也不触发任何额外启动/恢复。
+    ZcodeProcessOwner.Exit staleExit = new ZcodeProcessOwner.Exit(0, 9, 100L, false, null);
+    int startsBefore = count(control.calls, "start");
+    manager.handleServiceExitForTest(staleExit);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+    assertEquals(startsBefore, count(control.calls, "start"));
+    assertTrue(first.isAlive());
+
+    // 同代次的预期退出同样不影响：停止流程标记 expected 后，回调应被当作正常退出忽略。
+    ZcodeProcessOwner.Exit expected = new ZcodeProcessOwner.Exit(1, 143, 50L, true, null);
+    manager.handleServiceExitForTest(expected);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+    assertEquals(startsBefore, count(control.calls, "start"));
   }
 
   // ------------------------------------------------------------------ 工具

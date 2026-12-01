@@ -12,6 +12,16 @@
 # 就绪判定不看端口监听，而是真的发一次 HTTP GET，确认状态码与 ZCode 页面标识。
 # 进程身份 = PID + 内核出生时刻 + 工作目录 + 完整命令行；PID 只当查找线索。
 #
+# probe 的身份诊断键（不打印命令行原文/凭据）：
+#   ZCODE_RECORD_PRESENT/RECORD_PID/RECORD_START  运行记录是否存在及其内容
+#   ZCODE_PROC_VISIBLE/PROC_START_MATCH/PROC_CWD_MATCH/PROC_CMD_MATCH  各项核验结果
+#   ZCODE_SCAN_MATCH_COUNT   /proc 扫描命中的唯一完整身份数量
+#   ZCODE_IDENTITY_STATUS/IDENTITY_REASON  结论与原因码：
+#     VERIFIED / RECORD_MISSING / RECORD_INVALID / PID_NOT_VISIBLE /
+#     START_TICKS_MISMATCH / CWD_MISMATCH / CMDLINE_MISMATCH /
+#     NO_PROCESS_MATCH / MULTIPLE_PROCESS_MATCH / PROC_READ_FAILED
+#   只有 VERIFIED（唯一完整匹配）才允许外部进程复用和 Guest 侧停止；端口开放不认领未知进程。
+#
 # 退出码（供 Java 侧结构化判定，不再靠猜文本）：
 #   0  正常；21 安装不完整；23 已有实例但页面不健康；24 端口被别的进程占用；
 #   25 停止被拒绝；26 停止未确认。
@@ -70,49 +80,128 @@ proc_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; 
 proc_cwd() { readlink "/proc/$1/cwd" 2>/dev/null; }
 proc_cmd() { tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null; }
 
-# 只有"工作目录 + 入口脚本 + --web + 本端口"同时成立才算 ZCode。
-is_zcode() {
+# 进程身份诊断的状态位：verified_pid 逐项写入，probe 统一输出。
+# 不缓存 PID 就认领、不因为端口开放就停别人的进程；只有完整身份唯一匹配才给 VERIFIED。
+ID_RECORD_PRESENT=0
+ID_RECORD_PID=""
+ID_RECORD_START=""
+ID_PROC_VISIBLE=0
+ID_START_MATCH=0
+ID_CWD_MATCH=0
+ID_CMD_MATCH=0
+ID_SCAN_MATCH_COUNT=0
+ID_REASON=""
+
+id_reason() { ID_REASON="$1"; }
+
+# 只核对"工作目录 + 入口脚本 + --web + 本端口"，逐项写入诊断位；不打印命令行原文。
+check_zcode_cmd() {
   local pid="$1" cwd cmd
-  [ -n "$pid" ] || return 1
-  [ -r "/proc/$pid/cmdline" ] || return 1
-  cwd=$(proc_cwd "$pid") || return 1
+  ID_CWD_MATCH=0
+  ID_CMD_MATCH=0
+  [ -n "$pid" ] || { id_reason "RECORD_INVALID"; return 1; }
+  [ -r "/proc/$pid/cmdline" ] || { id_reason "PROC_READ_FAILED"; return 1; }
+  cwd=$(proc_cwd "$pid") || cwd=""
   # proot 内外看到的 cwd 可能带/不带 rootfs 前缀；两种都认，但必须仍以安装目录结尾。
   case "$cwd" in
-    "$Z/package"|*"$Z/package") ;;
-    *) return 1 ;;
+    "$Z/package"|*"$Z/package") ID_CWD_MATCH=1 ;;
+    *) id_reason "CWD_MISMATCH"; return 1 ;;
   esac
   cmd=$(proc_cmd "$pid")
-  case "$cmd" in *"bin/zcode.mjs"*) ;; *) return 1 ;; esac
-  case " $cmd " in *" --web "*) ;; *) return 1 ;; esac
-  case " $cmd " in *" --port $PORT "*|*" --port=$PORT "*) ;; *) return 1 ;; esac
+  case "$cmd" in *"bin/zcode.mjs"*) ;; *) id_reason "CMDLINE_MISMATCH"; return 1 ;; esac
+  case " $cmd " in *" --web "*) ;; *) id_reason "CMDLINE_MISMATCH"; return 1 ;; esac
+  case " $cmd " in *" --port $PORT "*|*" --port=$PORT "*) ;; *) id_reason "CMDLINE_MISMATCH"; return 1 ;; esac
+  ID_CMD_MATCH=1
   return 0
 }
 
 read_record() {
-  REC_PID=$(sed -n 's/^pid=//p' "$REC" 2>/dev/null | head -1)
-  REC_START=$(sed -n 's/^start=//p' "$REC" 2>/dev/null | head -1)
+  ID_RECORD_PRESENT=0
+  ID_RECORD_PID=""
+  ID_RECORD_START=""
+  if [ -f "$REC" ]; then
+    ID_RECORD_PRESENT=1
+    ID_RECORD_PID=$(sed -n 's/^pid=//p' "$REC" 2>/dev/null | head -1)
+    ID_RECORD_START=$(sed -n 's/^start=//p' "$REC" 2>/dev/null | head -1)
+  fi
 }
 
-# 找到可确认的 ZCode 进程：先看记录，再扫 /proc；两者都要过身份核验。
+# 找到可确认的 ZCode 进程：先看记录再扫 /proc。写入完整诊断证据，不打印任何参数原文。
+# 命中唯一候选时把 PID 写入 VERIFIED_PID 并返回 0；多个候选时拒绝，绝不随便挑一个。
+# 必须在当前 shell 调用（不要用 $(verified_pid)），否则诊断全局位留在子 shell 里丢失。
+VERIFIED_PID=""
 verified_pid() {
   local pid="" d
+  VERIFIED_PID=""
+  ID_PROC_VISIBLE=0
+  ID_START_MATCH=0
+  ID_CWD_MATCH=0
+  ID_CMD_MATCH=0
+  ID_SCAN_MATCH_COUNT=0
+  ID_REASON=""
   read_record
-  if [ -n "${REC_PID:-}" ] && [ -n "${REC_START:-}" ]; then
-    if [ "$(proc_start "$REC_PID")" = "$REC_START" ] && is_zcode "$REC_PID"; then
-      echo "$REC_PID"
-      return 0
+
+  if [ "$ID_RECORD_PRESENT" -ne 1 ]; then
+    id_reason "RECORD_MISSING"
+  elif [ -z "${ID_RECORD_PID:-}" ] || [ -z "${ID_RECORD_START:-}" ]; then
+    id_reason "RECORD_INVALID"
+  else
+    if [ ! -r "/proc/$ID_RECORD_PID/stat" ]; then
+      id_reason "PID_NOT_VISIBLE"
+    else
+      ID_PROC_VISIBLE=1
+      if [ "$(proc_start "$ID_RECORD_PID")" != "$ID_RECORD_START" ]; then
+        id_reason "START_TICKS_MISMATCH"
+        ID_PROC_VISIBLE=0
+      elif check_zcode_cmd "$ID_RECORD_PID"; then
+        ID_START_MATCH=1
+        id_reason "VERIFIED"
+        VERIFIED_PID="$ID_RECORD_PID"
+        return 0
+      fi
     fi
   fi
+
+  # 记录不可用或身份不符时，扫 /proc 找唯一完整匹配；不因为端口开放就认领。
   for d in /proc/[0-9]*; do
     pid=${d#/proc/}
     [ "$pid" = "$$" ] && continue
     [ "$pid" = "${PPID:-0}" ] && continue
-    if is_zcode "$pid"; then
-      echo "$pid"
-      return 0
+    [ -r "/proc/$pid/stat" ] || continue
+    if check_zcode_cmd "$pid"; then
+      ID_SCAN_MATCH_COUNT=$((ID_SCAN_MATCH_COUNT + 1))
+      if [ "$ID_SCAN_MATCH_COUNT" -eq 1 ]; then
+        MATCH_PID="$pid"
+      fi
     fi
   done
+  if [ "$ID_SCAN_MATCH_COUNT" -eq 1 ]; then
+    ID_PROC_VISIBLE=1
+    ID_START_MATCH=1
+    id_reason "VERIFIED"
+    VERIFIED_PID="$MATCH_PID"
+    return 0
+  fi
+  if [ "$ID_SCAN_MATCH_COUNT" -gt 1 ]; then
+    id_reason "MULTIPLE_PROCESS_MATCH"
+  elif [ -z "${ID_REASON:-}" ]; then
+    id_reason "NO_PROCESS_MATCH"
+  fi
   return 1
+}
+
+# probe 专用：把最近一次 verified_pid 的诊断证据按稳定键输出，不含命令行原文/凭据。
+emit_identity_diagnostics() {
+  echo "ZCODE_RECORD_PRESENT $ID_RECORD_PRESENT"
+  echo "ZCODE_RECORD_PID ${ID_RECORD_PID:-0}"
+  echo "ZCODE_RECORD_START ${ID_RECORD_START:-0}"
+  echo "ZCODE_PROC_VISIBLE $ID_PROC_VISIBLE"
+  echo "ZCODE_PROC_START_MATCH $ID_START_MATCH"
+  echo "ZCODE_PROC_CWD_MATCH $ID_CWD_MATCH"
+  echo "ZCODE_PROC_CMD_MATCH $ID_CMD_MATCH"
+  echo "ZCODE_SCAN_MATCH_COUNT $ID_SCAN_MATCH_COUNT"
+  echo "ZCODE_IDENTITY_STATUS ${ID_REASON:-NO_PROCESS_MATCH}"
+  echo "ZCODE_IDENTITY_REASON ${ID_REASON:-NO_PROCESS_MATCH}"
 }
 
 write_record() {
@@ -146,17 +235,24 @@ cmd_inspect() {
 }
 
 cmd_probe() {
-  local pid open=0
+  local pid open=0 verified=0
   echo "ZCODE_HOME $Z"
   echo "ZCODE_PORT $PORT"
   if port_open; then open=1; fi
   echo "ZCODE_PORT_OPEN $open"
-  if pid=$(verified_pid); then
+  if verified_pid; then verified=1; fi
+  emit_identity_diagnostics
+  if [ "$verified" -eq 1 ]; then
+    pid="$VERIFIED_PID"
     echo "ZCODE_PID $pid"
     echo "ZCODE_START $(proc_start "$pid")"
     echo "ZCODE_CWD $(proc_cwd "$pid")"
     tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | while IFS= read -r argument; do
-      [ -n "$argument" ] && echo "ZCODE_ARG $argument"
+      # 只输出身份判定所需的参数，不输出可能含 token 的其它参数原文。
+      case "$argument" in
+        *bin/zcode.mjs|--web|--port) echo "ZCODE_ARG $argument" ;;
+        [0-9]*) [ "$argument" = "$PORT" ] && echo "ZCODE_ARG $argument" ;;
+      esac
     done
   fi
   if page_ready 5; then
@@ -170,7 +266,7 @@ cmd_probe() {
 
 cmd_stop() {
   local pid start i
-  if ! pid=$(verified_pid); then
+  if ! verified_pid; then
     if port_open; then
       say "STOP_REFUSED PORT_OCCUPIED_BY_OTHER"
       exit 25
@@ -179,6 +275,7 @@ cmd_stop() {
     say "STOPPED"
     exit 0
   fi
+  pid="$VERIFIED_PID"
   start=$(proc_start "$pid")
   say "停止 ZCode PID $pid"
   kill -TERM "$pid" 2>/dev/null || true
@@ -190,7 +287,7 @@ cmd_stop() {
   done
   if kill -0 "$pid" 2>/dev/null; then
     # 只有再次确认还是同一个 ZCode 进程，才允许强杀。
-    if [ "$(proc_start "$pid")" = "$start" ] && is_zcode "$pid"; then
+    if [ "$(proc_start "$pid")" = "$start" ] && check_zcode_cmd "$pid"; then
       say "强杀同身份 ZCode PID $pid"
       kill -KILL "$pid" 2>/dev/null || true
       i=0
@@ -218,7 +315,8 @@ cmd_stop() {
 
 cmd_start() {
   local pid
-  if pid=$(verified_pid); then
+  if verified_pid; then
+    pid="$VERIFIED_PID"
     if page_ready 5; then
       echo "ZCODE_PID $pid"
       say "SERVER_ALREADY_RUNNING $PORT"
@@ -245,7 +343,8 @@ cmd_start() {
 # proot 退出，容器里的全部 tracee 一起消失，表现就是端口 3030 消失、HTTP 返回 000。
 cmd_serve() {
   local pid
-  if pid=$(verified_pid); then
+  if verified_pid; then
+    pid="$VERIFIED_PID"
     echo "ZCODE_PID $pid"
     say "SERVER_ALREADY_RUNNING $PORT"
     exit 0
