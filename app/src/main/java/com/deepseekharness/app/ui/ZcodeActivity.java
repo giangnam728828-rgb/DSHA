@@ -21,14 +21,14 @@ import android.widget.TextView;
 import com.deepseekharness.app.util.UiText;
 
 /**
- * ZCode 入口页：确保运行时就绪、拉起本地 Web、再用既有的 WebPreviewActivity 以桌面宽度打开。
+ * ZCode 入口页：确认共享环境可用、运行时就绪、3030 页面真的能访问，然后进入 ZCode 自己的页面。
  *
  * <p>刻意不碰 DSH 的启动目标与页面路由：ZCode 是并行的第二个工作台，互不影响。所有重活都在
  * 后台线程，主线程只更新这一个页面的文案，失败时把真实输出原样展示，不吞错误。
  */
 public final class ZcodeActivity extends Activity {
 
-  /** 与 ZcodeRuntime 共用的端口；WebPreviewActivity 直接指向它。 */
+  /** 与 ZcodeRuntime 共用的端口；ZcodeWebActivity 直接指向它。 */
   static final int PORT = 3030;
 
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -125,22 +125,23 @@ public final class ZcodeActivity extends Activity {
       bar.setVisibility(View.VISIBLE);
       retry.setVisibility(View.GONE);
       detail.setVisibility(View.GONE);
-      status.setText(UiText.choose("正在检查 ZCode 环境…", "Checking ZCode environment…"));
+      status.setText(UiText.choose("正在检查共享 Ubuntu 环境…", "Checking the shared Ubuntu environment…"));
     });
     new Thread(() -> {
+      // 顺序固定：先确认共享 Guest 可用、没有并发维护，再谈安装和启动。
+      // 以前是"装完、启动完才发现 Guest 不可用"，用户白等几分钟才看到错误。
+      String blocker = environmentBlocker();
+      if (blocker != null) {
+        fail(blocker);
+        working = false;
+        return;
+      }
+      status(UiText.choose("环境就绪，正在准备 ZCode…", "Environment ready. Preparing ZCode…"));
       String log = ZcodeRuntime.prepare(this, stage -> status(stage));
       if (!isFinishing() && !isDestroyed()) {
         if (log == null) {
           status(UiText.choose("正在打开 ZCode…", "Opening ZCode…"));
-          if (needsEnvironment()) {
-            fail(UiText.choose(
-                "DSH 的运行环境还没就绪。请回到首页先启动一次 DeepSeek，再打开 ZCode。",
-                "The DSH environment is not ready yet. Start DeepSeek once on the home screen, then open ZCode."));
-            working = false;
-            return;
-          }
-          startActivity(WebPreviewActivity.intent(
-              this, "http://127.0.0.1:" + ZcodeRuntime.PORT + "/", null));
+          startActivity(ZcodeWebActivity.intent(this));
           finish();
         } else {
           fail(log);
@@ -150,15 +151,37 @@ public final class ZcodeActivity extends Activity {
     }, "zcode-bringup").start();
   }
 
-  /** 与首页一致的恢复判定：环境未就绪或存在待办维护时，终端无法可靠启动。 */
-  private boolean needsEnvironment() {
+  /**
+   * 返回阻断原因；null 表示可以继续。
+   *
+   * <p>只看共享 Guest 的状态，不看 DSH 的聊天 Web 服务：ZCode 依赖的是环境，不是 DSH 的
+   * 页面身份。维护进行中也不允许并发启动，避免和备份/升级抢同一套 rootfs。
+   */
+  private String environmentBlocker() {
     try {
-      return com.deepseekharness.app.core.EnvironmentAccess.needsRecovery(
-          com.deepseekharness.app.core.HarnessController.get(this));
-    } catch (Throwable ignored) {
-      // 取不到状态时不阻断用户：终端自己会报出真实原因。
-      return false;
+      com.deepseekharness.app.runtime.ProotBootstrap boot =
+          new com.deepseekharness.app.runtime.ProotBootstrap(this, false);
+      if (!boot.isEnvironmentInstalled() || !boot.isEnvironmentReady()) {
+        return UiText.choose(
+            "共享 Ubuntu 环境还没有准备好。请先回到首页启动一次 DeepSeek，等基础环境安装完成后再打开 ZCode。",
+            "The shared Ubuntu environment is not ready. Start DeepSeek once on the home screen, wait for it to install, then open ZCode again.");
+      }
+      if (com.deepseekharness.app.core.MaintenanceCoordinator.isEnvironmentTaskBusy()) {
+        return UiText.choose(
+            "基础环境正在维护（安装、备份或升级），暂时不能启动 ZCode。请等这次维护结束后重试。",
+            "The base environment is being maintained. Wait for it to finish, then retry.");
+      }
+      if (com.deepseekharness.app.core.EnvironmentAccess.needsRecovery(
+          com.deepseekharness.app.core.HarnessController.get(this))) {
+        return UiText.choose(
+            "DSH 的运行环境需要恢复。请先回到首页完成一次环境恢复，再打开 ZCode。",
+            "The DSH runtime needs recovery. Finish a recovery on the home screen, then open ZCode.");
+      }
+    } catch (Throwable unknown) {
+      // 取不到状态时不阻断用户：真正的原因会由下面的启动日志原样报出来。
+      return null;
     }
+    return null;
   }
 
   private void status(String text) {

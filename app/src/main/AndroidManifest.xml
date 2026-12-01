@@ -206,12 +206,21 @@
             android:exported="false"
             android:theme="@style/Theme.DeepseekHarness" />
 
-        <!-- ZCode 第二工作台：独立任务承载准备页，就绪后切到 WebPreviewActivity。 -->
+        <!-- ZCode 第二工作台：独立任务承载准备页，就绪后进入 ZCode 自己的 WebView。 -->
         <activity
             android:name=".ui.ZcodeActivity"
             android:exported="false"
             android:launchMode="singleTop"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
+            android:theme="@style/Theme.DeepseekHarness" />
+
+        <!-- ZCode 独立页面：自己的 WebView、Profile 与页面状态，不经过 DSH 的预览链路。 -->
+        <activity
+            android:name=".ui.ZcodeWebActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|uiMode"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.DeepseekHarness" />
 
         <activity
