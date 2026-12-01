@@ -2,13 +2,19 @@
 # ZCode 本地 Web 服务的启动/停止/探测入口（在 DSHA 的 Ubuntu guest 内执行）。
 #
 # 子命令：
-#   start   （默认）幂等启动；已有可确认的 ZCode 实例就复用，端口被别的进程占用就失败
+#   start   启动前判定：已有可确认实例就复用，端口被别的进程占用就失败，可以新起时报 SERVER_IDLE。
+#           它不拉起服务本身：后台化的 Node 会随本脚本一起被 proot 的 --kill-on-exit 收走。
+#   serve   （长期）前台运行 Node Web 服务，exec 成容器主进程；由 Java 侧 ProcessOwner 持有。
 #   stop    先核验身份再停止；身份无法确认时拒绝，绝不按端口或进程名杀
 #   probe   只读：端口、进程身份、页面健康
 #   inspect 只读：Node 版本、安装完整性、可用空间
 #
 # 就绪判定不看端口监听，而是真的发一次 HTTP GET，确认状态码与 ZCode 页面标识。
 # 进程身份 = PID + 内核出生时刻 + 工作目录 + 完整命令行；PID 只当查找线索。
+#
+# 退出码（供 Java 侧结构化判定，不再靠猜文本）：
+#   0  正常；21 安装不完整；23 已有实例但页面不健康；24 端口被别的进程占用；
+#   25 停止被拒绝；26 停止未确认。
 set -u
 
 export PATH="/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
@@ -56,15 +62,6 @@ page_ready() {
     return 0
   fi
   PAGE_REASON="unexpected body"
-  return 1
-}
-
-wait_page() {
-  local deadline=$((SECONDS + $1))
-  while [ $SECONDS -lt $deadline ]; do
-    if page_ready 4; then return 0; fi
-    sleep 1
-  done
   return 1
 }
 
@@ -220,7 +217,7 @@ cmd_stop() {
 }
 
 cmd_start() {
-  local pid i
+  local pid
   if pid=$(verified_pid); then
     if page_ready 5; then
       echo "ZCODE_PID $pid"
@@ -237,51 +234,39 @@ cmd_start() {
     say "端口已监听但不属于可确认的 ZCode 进程，拒绝重复启动"
     exit 24
   fi
-
+  # 只报"可以新起"；真正的服务进程由 serve 以前台方式拉起，Java 侧持有它的 proot 进程。
   cd "$Z/package" 2>/dev/null || { say "NO_PACKAGE"; exit 21; }
   [ -f bin/zcode.mjs ] || { say "NO_ENTRY"; exit 21; }
+  say "SERVER_IDLE $PORT"
+}
 
-  [ -f "$Z/web.log" ] && mv -f "$Z/web.log" "$Z/web.log.1" 2>/dev/null
-  : > "$Z/web.log"
-  if command -v setsid >/dev/null 2>&1; then
-    setsid nohup node bin/zcode.mjs --web --port "$PORT" --no-open \
-      >> "$Z/web.log" 2>&1 < /dev/null &
-  else
-    nohup node bin/zcode.mjs --web --port "$PORT" --no-open \
-      >> "$Z/web.log" 2>&1 < /dev/null &
-  fi
-  LAUNCH_PID=$!
-  echo "ZCODE_PID $LAUNCH_PID"
-  write_record "$LAUNCH_PID" || say "RECORD_FAILED $LAUNCH_PID"
-
-  i=0
-  while [ "$i" -lt 90 ]; do
-    sleep 1
-    if port_open; then break; fi
-    i=$((i + 1))
-    if ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
-      say "SERVER_EXITED $PORT 启动进程已退出"
-      tail -20 "$Z/web.log" 2>/dev/null
-      exit 22
-    fi
-  done
-  if ! port_open; then
-    say "SERVER_TIMEOUT $PORT 端口未监听"
-    tail -20 "$Z/web.log" 2>/dev/null
-    exit 22
-  fi
-
-  if wait_page 60; then
-    say "SERVER_READY $PORT"
+# 长期运行：node 必须留在前台并 exec 成容器主进程。
+# 后台化（setsid nohup … &）在这里必然被 proot 的 --kill-on-exit 收走：脚本一退出，
+# proot 退出，容器里的全部 tracee 一起消失，表现就是端口 3030 消失、HTTP 返回 000。
+cmd_serve() {
+  local pid
+  if pid=$(verified_pid); then
+    echo "ZCODE_PID $pid"
+    say "SERVER_ALREADY_RUNNING $PORT"
     exit 0
   fi
-  say "SERVER_TIMEOUT $PORT 端口已监听但页面未就绪（${PAGE_REASON:-unknown}）"
-  tail -20 "$Z/web.log" 2>/dev/null
-  exit 22
+  if port_open; then
+    say "SERVER_PORT_OCCUPIED $PORT"
+    exit 24
+  fi
+  cd "$Z/package" 2>/dev/null || { say "NO_PACKAGE"; exit 21; }
+  [ -f bin/zcode.mjs ] || { say "NO_ENTRY"; exit 21; }
+  mkdir -p "$Z" 2>/dev/null || true
+  # exec 之前写记录：进程号不变，出生时刻不变，probe/stop 仍能按同一身份核验。
+  echo "ZCODE_PID $$"
+  write_record "$$" || say "RECORD_FAILED $$"
+  say "SERVER_LAUNCH $PORT"
+  exec node bin/zcode.mjs --web --port "$PORT" --no-open
 }
 
 case "${1:-start}" in
   start) cmd_start ;;
+  serve) cmd_serve ;;
   stop) cmd_stop ;;
   probe) cmd_probe ;;
   inspect) cmd_inspect ;;

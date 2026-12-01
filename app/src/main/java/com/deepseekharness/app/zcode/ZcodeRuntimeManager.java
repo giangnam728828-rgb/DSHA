@@ -4,25 +4,32 @@ import android.content.Context;
 import android.os.SystemClock;
 
 import com.deepseekharness.app.DshaApp;
+import com.deepseekharness.app.util.SensitiveData;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
  * ZCode 运行时的唯一权威：状态、串行操作、身份核验、健康检查与有界自动恢复。
  *
- * <p>Activity 只订阅状态、触发动作；关掉页面、旋转、切到 DSH、应用退到后台都不会经过这里，
- * 所以不会误停 Node 服务。所有启动/停止/重启/修复都在同一条单线程队列上排队，重复点击只会
- * 复用同一个任务，不会拉起第二个实例。
+ * <p>Activity 只订阅状态、触发动作；关掉页面、旋转、切到 DSH、应用退到后台都不会经过这里，所以不会
+ * 误停 Node 服务。所有启动/停止/重启/修复都在同一条单线程队列上排队，重复点击只会复用同一个任务，
+ * 不会拉起第二个实例。
  *
- * <p>安全边界：端口被占用不等于 ZCode 在跑；停止前必须重新核对 PID + 内核出生时刻 + 工作目录
- * + 命令行。任何一项对不上就拒绝对话，不按端口、不按进程名、不按旧 PID 文件杀进程。
+ * <p>服务进程由 {@link ZcodeProcessOwner} 持有：Node 必须以前台主进程方式运行在 proot 里（proot 带
+ * {@code --kill-on-exit}，后台化的 Node 会随启动脚本一起被收走）。因此"就绪"不能只看某一行输出，
+ * 必须同时满足：进程仍存活、身份符合 ZCode、Guest 侧端口与页面可达、App 侧 HTTP 页面可达。
+ *
+ * <p>安全边界：端口被占用不等于 ZCode 在跑；停止前必须重新核对 PID + 内核出生时刻 + 工作目录 +
+ * 命令行。任何一项对不上就拒绝对话，不按端口、不按进程名、不按旧 PID 文件杀进程。
  */
 public final class ZcodeRuntimeManager {
 
@@ -35,6 +42,12 @@ public final class ZcodeRuntimeManager {
 
   /** 安装所需的最小可用空间（KiB）：约 1.2 GiB，给解包与临时文件留余量。 */
   static final long INSTALL_DISK_KB = 1_200_000L;
+
+  /** 从拉起服务到页面可用的总预算。超过就是 START_TIMEOUT，不是"再等等"。 */
+  static final long READY_TIMEOUT_MS = 120_000L;
+
+  /** 就绪轮询间隔：App 侧页面探测是本地请求，代价低。 */
+  static final long READY_POLL_MS = 500L;
 
   private static final long[] DEFAULT_BACKOFF_MS = {5_000L, 15_000L, 45_000L};
 
@@ -51,12 +64,95 @@ public final class ZcodeRuntimeManager {
     long elapsedMs();
   }
 
+  /**
+   * 一次健康判定的分层事实。
+   *
+   * <p>Guest 侧、App 侧与进程侧是三层独立证据，任何一层失败都不等于另外两层失败；把它们折叠成一句
+   * "HEALTH_FAILED" 会让下一次定位重新回到猜。
+   */
+  public record Diagnostics(
+      int guestPortOpen,
+      String guestPage,
+      String guestPageReason,
+      String guestHttp,
+      int guestPid,
+      String guestStart,
+      int appHttpStatus,
+      String appError,
+      boolean appMarker,
+      String appAsset,
+      String processState) {
+
+    /** 一行诊断；不含页面正文、token 或 cookie。 */
+    public String describe() {
+      StringBuilder text = new StringBuilder("guest[port=").append(guestPortOpen);
+      text.append(" page=").append(guestPage);
+      text.append(" http=").append(guestHttp);
+      text.append(" pid=").append(guestPid);
+      if (!guestStart.isEmpty()) text.append(" start=").append(guestStart);
+      if (!guestPageReason.isEmpty()) text.append(" reason=").append(guestPageReason);
+      text.append("] app[http=").append(appHttpStatus);
+      text.append(" marker=").append(appMarker ? 1 : 0);
+      text.append(" asset=").append(appAsset);
+      if (!appError.isEmpty()) text.append(" err=").append(appError);
+      text.append("] proc[").append(processState).append(']');
+      return text.toString();
+    }
+  }
+
+  private enum StopOutcome {
+    STOP_CONFIRMED,
+    ALREADY_STOPPED,
+    STOP_REFUSED,
+    STOP_FAILED,
+    STOP_UNCONFIRMED;
+
+    boolean confirmed() {
+      return this == STOP_CONFIRMED || this == ALREADY_STOPPED;
+    }
+  }
+
+  private record StopReport(StopOutcome outcome, String detail) {
+    boolean confirmed() {
+      return outcome != null && outcome.confirmed();
+    }
+  }
+
+  private record GuestFacts(
+      boolean portOpen, boolean pageOk, String pageReason, String http, int pid, String start) {
+
+    static GuestFacts parse(String output) {
+      return new GuestFacts(
+          "1".equals(token(output, "ZCODE_PORT_OPEN")),
+          "ok".equals(token(output, "ZCODE_PAGE")),
+          token(output, "ZCODE_PAGE_REASON"),
+          token(output, "ZCODE_HTTP"),
+          (int) number(token(output, "ZCODE_PID")),
+          token(output, "ZCODE_START"));
+    }
+  }
+
+  private record AppFacts(
+      int status, String error, boolean marker, String asset, boolean healthy) {}
+
+  /** 等待页面期间看到的三种事实；"超时"要单独收集证据，不能直接当成失败结论。 */
+  private enum Ready {
+    PAGE_READY,
+    PROCESS_GONE,
+    TIMED_OUT
+  }
+
+  private interface Command {
+    ZcodeControl.CommandResult run() throws IOException;
+  }
+
   private final ZcodeControl control;
   private final ZcodeHealth.Fetch fetch;
   private final GuestGate gate;
   private final ZcodeLog log;
   private final Clock clock;
   private final long[] backoffMs;
+  private final ZcodeProcessOwner owner;
 
   private final Object lock = new Object();
   private final ScheduledExecutorService ops =
@@ -71,11 +167,18 @@ public final class ZcodeRuntimeManager {
   private ZcodeRuntimeState state = ZcodeRuntimeState.STOPPED;
   private String detail = "";
   private ZcodeProcessIdentity identity;
+  private Diagnostics diagnostics;
   private boolean userStopped;
+  private volatile boolean ownsService;
   private int recoveryAttempts;
   private long nextRecoveryAtMs;
   private Future<?> pendingStart;
   private Future<?> pendingStop;
+
+  /** 测试可收紧的就绪预算；生产沿用常量。 */
+  long readyTimeoutMs = READY_TIMEOUT_MS;
+
+  long readyPollMs = READY_POLL_MS;
 
   public ZcodeRuntimeManager(Context context) {
     this(
@@ -101,6 +204,20 @@ public final class ZcodeRuntimeManager {
     this.log = log == null ? ZcodeLog.NONE : log;
     this.clock = clock;
     this.backoffMs = backoffMs == null || backoffMs.length == 0 ? DEFAULT_BACKOFF_MS : backoffMs;
+    this.owner =
+        new ZcodeProcessOwner(
+            this.log,
+            new ZcodeProcessOwner.Listener() {
+              @Override
+              public void onServiceOutput(long generation, String line) {
+                // 输出已经由 ProcessOwner 有界落盘；这里不再重复处理。
+              }
+
+              @Override
+              public void onServiceExit(ZcodeProcessOwner.Exit exit) {
+                handleServiceExit(exit);
+              }
+            });
   }
 
   /** 进程级单例由 Application 持有，Activity 重建不会重置运行状态。 */
@@ -123,6 +240,13 @@ public final class ZcodeRuntimeManager {
   public ZcodeProcessIdentity identity() {
     synchronized (lock) {
       return identity;
+    }
+  }
+
+  /** 最近一次健康判定的分层事实；没有判定过时为 {@code null}。 */
+  public Diagnostics diagnostics() {
+    synchronized (lock) {
+      return diagnostics;
     }
   }
 
@@ -173,13 +297,14 @@ public final class ZcodeRuntimeManager {
                 try {
                   runStop();
                 } catch (Throwable failure) {
-                  fail("STOP_EXCEPTION", String.valueOf(failure));
+                  fail("STOP_EXCEPTION", describe(failure));
                 }
               });
       return pendingStop;
     }
   }
 
+  /** 重启：先安全停止，再用现有安装重新启动；停止无法确认时绝不动安装目录。 */
   public Future<?> restart() {
     synchronized (lock) {
       userStopped = false;
@@ -190,31 +315,14 @@ public final class ZcodeRuntimeManager {
           ops.submit(
               () -> {
                 try {
-                  runStopQuiet();
+                  StopReport stopped = stopService();
+                  if (!stopped.confirmed()) {
+                    fail("RESTART_STOP_UNCONFIRMED", stopped.detail());
+                    return;
+                  }
                   runStart("restart", false);
                 } catch (Throwable failure) {
-                  fail("RESTART_EXCEPTION", String.valueOf(failure));
-                }
-              });
-      return pendingStart;
-    }
-  }
-
-  /** 修复：先安全停下，再强制重装，最后重新启动；任一步失败都保留原有安装。 */
-  public Future<?> repair() {
-    synchronized (lock) {
-      userStopped = false;
-      recoveryAttempts = 0;
-      nextRecoveryAtMs = 0;
-      if (pendingStart != null && !pendingStart.isDone()) return pendingStart;
-      pendingStart =
-          ops.submit(
-              () -> {
-                try {
-                  runStopQuiet();
-                  runStart("repair", true);
-                } catch (Throwable failure) {
-                  fail("REPAIR_EXCEPTION", String.valueOf(failure));
+                  fail("RESTART_EXCEPTION", describe(failure));
                 }
               });
       return pendingStart;
@@ -222,10 +330,26 @@ public final class ZcodeRuntimeManager {
   }
 
   /**
+   * 修复：先安全停下，再用现有安装重启；只有重启仍失败且原因与安装完整性相关时才重装。
+   *
+   * <p>用户遇到 HTTP 000 时不应该每次都重新下载与展开 ZCode。停止未确认、端口冲突、Guest 不可用、
+   * Node 版本过低、磁盘不足这些情况下重装毫无帮助，只会把一份可用的安装换成一份新的不确定。
+   */
+  public Future<?> repair() {
+    synchronized (lock) {
+      userStopped = false;
+      recoveryAttempts = 0;
+      nextRecoveryAtMs = 0;
+      if (pendingStart != null && !pendingStart.isDone()) return pendingStart;
+      pendingStart = ops.submit(() -> runRepair());
+      return pendingStart;
+    }
+  }
+
+  /**
    * 只核对现状，不启动任何东西。
    *
-   * <p>页面回到前台时调用：后端还健康就保持原状态，页面自己重载；只有后端真的不可用才进入
-   * 恢复队列。
+   * <p>页面回到前台时调用：后端还健康就保持原状态，页面自己重载；只有后端真的不可用才进入恢复队列。
    */
   public Future<?> refresh() {
     synchronized (lock) {
@@ -241,7 +365,7 @@ public final class ZcodeRuntimeManager {
                 try {
                   runRefresh();
                 } catch (Throwable failure) {
-                  log.event("REFRESH_FAILED", String.valueOf(failure));
+                  log.event("REFRESH_FAILED", describe(failure));
                 }
               });
       return task;
@@ -278,7 +402,7 @@ public final class ZcodeRuntimeManager {
               log.event("RECOVERY_START", "attempt=" + attempt);
               runRecover(reason);
             } catch (Throwable failure) {
-              fail("RECOVERY_EXCEPTION", String.valueOf(failure));
+              fail("RECOVERY_EXCEPTION", describe(failure));
             }
           },
           delay,
@@ -288,6 +412,7 @@ public final class ZcodeRuntimeManager {
 
   /** 测试与退出清理用：不再接受新任务。 */
   void shutdown() {
+    owner.shutdown();
     ops.shutdownNow();
   }
 
@@ -307,7 +432,7 @@ public final class ZcodeRuntimeManager {
                 try {
                   runStart(trigger, forceInstall);
                 } catch (Throwable failure) {
-                  fail("START_EXCEPTION", String.valueOf(failure));
+                  fail("START_EXCEPTION", describe(failure));
                 }
               });
       return pendingStart;
@@ -319,91 +444,190 @@ public final class ZcodeRuntimeManager {
     transition(ZcodeRuntimeState.CHECKING_GUEST, "guest");
     String blocker = gate.blocker();
     if (blocker != null) {
-      fail("GUEST_" + blocker, "guest");
+      fail("GUEST_" + blocker, "gate");
       return;
     }
 
-    String inspected;
-    try {
-      inspected = control.inspect();
-    } catch (Exception failed) {
-      fail("INSPECT_FAILED", String.valueOf(failed));
+    ZcodeControl.CommandResult inspected = command(control::inspect);
+    if (inspected == null) {
+      fail("INSPECT_FAILED", "exception");
       return;
     }
-    String node = token(inspected, "ZCODE_NODE");
+    if (inspected.timedOut()) {
+      fail("INSPECT_TIMEOUT", inspected.describe());
+      return;
+    }
+    if (inspected.exitCode() != 0) {
+      fail("INSPECT_FAILED", inspected.describe() + " " + tail(inspected.output()));
+      return;
+    }
+    String node = token(inspected.output(), "ZCODE_NODE");
     if (node.isEmpty()) {
-      fail("INSPECT_FAILED", tail(inspected));
+      fail("INSPECT_FAILED", tail(inspected.output()));
       return;
     }
     if (!nodeAtLeast(node, 24, 14)) {
       fail("NODE_TOO_OLD", node);
       return;
     }
-    boolean installed = "ready".equals(token(inspected, "ZCODE_INSTALL"));
+    boolean installed = "ready".equals(token(inspected.output(), "ZCODE_INSTALL"));
     if (!installed || forceInstall) {
-      long disk = number(token(inspected, "ZCODE_DISK_KB"));
+      long disk = number(token(inspected.output(), "ZCODE_DISK_KB"));
       if (disk > 0 && disk < INSTALL_DISK_KB) {
         fail("DISK_LOW", "kb=" + disk);
         return;
       }
       transition(ZcodeRuntimeState.INSTALLING, forceInstall ? "repair" : "install");
-      String output;
-      try {
-        output = control.install();
-      } catch (Exception failed) {
-        fail("INSTALL_FAILED", String.valueOf(failed));
+      ZcodeControl.CommandResult installedResult = command(control::install);
+      if (installedResult == null) {
+        fail("INSTALL_FAILED", "exception");
         return;
       }
-      if (!output.contains("INSTALL_OK") && !output.contains("RUNTIME_READY")) {
-        fail("INSTALL_FAILED", tail(output));
+      if (installedResult.timedOut()) {
+        fail("INSTALL_TIMEOUT", installedResult.describe());
+        return;
+      }
+      if (installedResult.exitCode() != 0
+          || (!installedResult.output().contains("INSTALL_OK")
+              && !installedResult.output().contains("RUNTIME_READY"))) {
+        fail("INSTALL_FAILED", installedResult.describe() + " " + tail(installedResult.output()));
         return;
       }
       log.event("INSTALL_DONE", forceInstall ? "repair" : "install");
     }
 
     transition(ZcodeRuntimeState.STARTING, "start");
-    String started;
-    try {
-      started = control.start();
-    } catch (Exception failed) {
-      fail("START_FAILED", String.valueOf(failed));
+    ZcodeControl.CommandResult pre = command(control::start);
+    if (pre == null) {
+      fail("START_FAILED", "exception");
       return;
     }
-    if (started.contains("SERVER_PORT_OCCUPIED")) {
+    String preOutput = pre.output();
+    if (pre.timedOut()) {
+      fail("START_TIMEOUT", pre.describe());
+      return;
+    }
+    if (pre.exitCode() == 24 || preOutput.contains("SERVER_PORT_OCCUPIED")) {
       // 端口被别的进程占着：明确失败，绝不清理端口、绝不杀未知进程。
-      fail("PORT_CONFLICT", tail(started));
+      fail("PORT_CONFLICT", tail(preOutput));
       return;
     }
-    if (started.contains("SERVER_EXISTING_UNHEALTHY")) {
+    if (pre.exitCode() == 21
+        || preOutput.contains("NO_PACKAGE")
+        || preOutput.contains("NO_ENTRY")) {
+      fail("INSTALL_DAMAGED", tail(preOutput));
+      return;
+    }
+    if (pre.exitCode() == 23 || preOutput.contains("SERVER_EXISTING_UNHEALTHY")) {
       // 已确认是自己的进程，只是页面没起来：不重复拉起，交给健康检查判定。
       transition(ZcodeRuntimeState.VERIFYING, "verify-existing");
-      verifyServing(started);
+      verifyServing(preOutput, false);
       return;
     }
-    if (!started.contains("SERVER_READY") && !started.contains("SERVER_ALREADY_RUNNING")) {
-      fail("START_FAILED", tail(started));
+    if (pre.exitCode() != 0) {
+      fail("START_FAILED", pre.describe() + " " + tail(preOutput));
+      return;
+    }
+    if (preOutput.contains("SERVER_ALREADY_RUNNING")) {
+      ownsService = false;
+      transition(ZcodeRuntimeState.VERIFYING, "verify-reuse");
+      verifyServing(preOutput, false);
+      return;
+    }
+    if (!preOutput.contains("SERVER_IDLE")) {
+      fail("START_UNEXPECTED", tail(preOutput));
       return;
     }
 
+    if (!launchService()) return;
     transition(ZcodeRuntimeState.VERIFYING, "verify");
-    verifyServing(started);
+    Ready ready = awaitServing();
+    if (ready == Ready.PROCESS_GONE) {
+      ZcodeProcessOwner.Exit exit = owner.lastExit();
+      String output = owner.tail();
+      fail(
+          "PROCESS_EXITED",
+          (exit == null ? "gen=" + owner.generation() : exit.describe())
+              + (output.isEmpty() ? "" : " out=" + output));
+      return;
+    }
+    verifyServing(preOutput, ready == Ready.TIMED_OUT);
+  }
+
+  /** 由 {@link ZcodeProcessOwner} 拉起前台 Node；失败时已经写好明确原因码。 */
+  private boolean launchService() {
+    ZcodeProcessOwner.Start started;
+    try {
+      started = owner.start(control::launchService);
+    } catch (RuntimeException failed) {
+      fail("PROCESS_START_FAILED", describe(failed));
+      return false;
+    }
+    if (started == ZcodeProcessOwner.Start.FAILED) {
+      fail("PROCESS_START_FAILED", "proc " + owner.failure());
+      return false;
+    }
+    ownsService = true;
+    log.event(
+        "SERVICE_LAUNCH",
+        "state=" + started + " gen=" + owner.generation() + " " + owner.describe());
+    return true;
+  }
+
+  /**
+   * 等 App 侧页面可用，同时盯着进程是否先退出。
+   *
+   * <p>"脚本打印过 SERVER_READY"不是证据：打印完立刻退出同样能通过文本匹配。这里以进程存活为前
+   * 提、页面可用为条件；进程先退出就立刻返回，由调用方带真实退出码报错。超时不在本方法里下结论，
+   * 而是交回上层继续采集 Guest 侧与进程侧的证据 —— 否则"App 侧连不上"会被误判成"服务没起来"。
+   */
+  private Ready awaitServing() {
+    long generation = owner.generation();
+    long deadline = nowMs() + readyTimeoutMs;
+    while (true) {
+      ZcodeProcessOwner.Exit exit = owner.lastExit();
+      if (exit != null && exit.generation() == generation && !exit.expected()) {
+        log.event("SERVICE_EXIT_DURING_START", exit.describe());
+        return Ready.PROCESS_GONE;
+      }
+      if (pageReachable()) return Ready.PAGE_READY;
+      if (nowMs() >= deadline) return Ready.TIMED_OUT;
+      try {
+        Thread.sleep(readyPollMs);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return Ready.TIMED_OUT;
+      }
+    }
   }
 
   /** 身份与页面必须同时成立才 READY；只有一边成立是 DEGRADED，两边都不成立是 FAILED。 */
-  private void verifyServing(String contextOutput) {
-    ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
-    String probed = "";
-    try {
-      probed = control.probe();
-    } catch (Exception failed) {
-      log.event("PROBE_FAILED", String.valueOf(failed));
-    }
-    ZcodeProcessIdentity current = ZcodeProcessIdentity.parse(probed);
+  private void verifyServing(String contextOutput, boolean timedOut) {
+    ZcodeControl.CommandResult probed = command(control::probe);
+    String probeOutput = probed == null ? "" : probed.output();
+    GuestFacts guest = GuestFacts.parse(probeOutput);
+    ZcodeProcessIdentity current = ZcodeProcessIdentity.parse(probeOutput);
     boolean identityOk = current != null && current.isZcode(PORT, HOME);
+    AppFacts app = appFacts();
+    Diagnostics snapshot =
+        new Diagnostics(
+            guest.portOpen() ? 1 : 0,
+            guest.pageOk() ? "ok" : "fail",
+            guest.pageReason(),
+            guest.http(),
+            guest.pid(),
+            guest.start(),
+            app.status(),
+            app.healthy() ? "" : app.error(),
+            app.marker(),
+            app.asset(),
+            processState());
     synchronized (lock) {
+      diagnostics = snapshot;
       identity = identityOk ? current : null;
     }
-    if (identityOk && health.healthy()) {
+    boolean processOk = !ownsService || owner.alive();
+    if (identityOk && guest.portOpen() && guest.pageOk() && app.healthy() && processOk) {
       synchronized (lock) {
         recoveryAttempts = 0;
         nextRecoveryAtMs = 0;
@@ -412,67 +636,162 @@ public final class ZcodeRuntimeManager {
       log.event("READY", current.describe());
       return;
     }
-    if (identityOk || health.healthy()) {
-      String reason = identityOk ? "HEALTH_FAILED " + health.summary() : "IDENTITY_UNCONFIRMED";
-      transition(ZcodeRuntimeState.DEGRADED, reason);
-      log.event("DEGRADED", reason);
+    if (identityOk && guest.pageOk() && app.healthy() && !processOk) {
+      fail("PROCESS_EXITED", "page-ok-but-process-gone " + snapshot.describe());
       return;
     }
-    fail("HEALTH_FAILED", health.summary() + " " + tail(probed.isEmpty() ? contextOutput : probed));
+    String budget = timedOut ? " timeout=" + readyTimeoutMs + "ms" : "";
+    if (identityOk || guest.portOpen() || app.marker()) {
+      String reason;
+      if (!identityOk) {
+        reason = "IDENTITY_UNCONFIRMED";
+      } else if (!processOk) {
+        reason = "PROCESS_EXITED";
+      } else if (!guest.pageOk()) {
+        reason = "HEALTH_FAILED guest";
+      } else {
+        reason = "HEALTH_FAILED app";
+      }
+      String text = reason + budget + " " + snapshot.describe();
+      transition(ZcodeRuntimeState.DEGRADED, text);
+      log.event("DEGRADED", text);
+      return;
+    }
+    // 没有任何响应（连接被拒/无页面）与"有响应但不对"是不同故障：前者是超时，后者是页面错误。
+    String code = timedOut && app.status() == 0 ? "HEALTH_TIMEOUT" : "HEALTH_FAILED";
+    fail(
+        code,
+        budget.trim()
+            + " "
+            + snapshot.describe()
+            + (probeOutput.isEmpty() && contextOutput != null && !contextOutput.isEmpty()
+                ? " " + tail(contextOutput)
+                : ""));
   }
 
   private void runStop() {
-    log.event("STOP_BEGIN", String.valueOf(state));
-    if (state == ZcodeRuntimeState.STOPPED) {
+    log.event("STOP_BEGIN", String.valueOf(state()));
+    if (state() == ZcodeRuntimeState.STOPPED) {
       transition(ZcodeRuntimeState.STOPPED, "stopped");
       return;
     }
     transition(ZcodeRuntimeState.STOPPING, "stop");
-    String output;
-    try {
-      output = control.stop();
-    } catch (Exception failed) {
-      fail("STOP_FAILED", String.valueOf(failed));
-      return;
+    StopReport report = stopService();
+    switch (report.outcome()) {
+      case STOP_CONFIRMED, ALREADY_STOPPED -> {
+        synchronized (lock) {
+          identity = null;
+        }
+        transition(ZcodeRuntimeState.STOPPED, "stopped");
+        log.event("STOPPED", report.detail());
+      }
+      case STOP_REFUSED -> fail("STOP_REFUSED", report.detail());
+      case STOP_UNCONFIRMED -> fail("STOP_UNCONFIRMED", report.detail());
+      case STOP_FAILED -> fail("STOP_FAILED", report.detail());
     }
-    if (output.contains("REFUSED")) {
-      fail("STOP_REFUSED", tail(output));
-      return;
-    }
-    if (!output.contains("STOPPED")) {
-      fail("STOP_UNCONFIRMED", tail(output));
-      return;
-    }
-    String probed;
-    try {
-      probed = control.probe();
-    } catch (Exception failed) {
-      fail("STOP_UNCONFIRMED", String.valueOf(failed));
-      return;
-    }
-    boolean portOpen = "1".equals(token(probed, "ZCODE_PORT_OPEN"));
-    ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
-    if (portOpen || health.healthy()) {
-      // 脚本说停了，但端口/页面还在：可能是别的进程接手了端口。不宣称成功。
-      fail("STOP_UNCONFIRMED", "port_open=" + (portOpen ? 1 : 0) + " " + health.summary());
-      return;
-    }
-    synchronized (lock) {
-      identity = null;
-    }
-    transition(ZcodeRuntimeState.STOPPED, "stopped");
-    log.event("STOPPED", "port=" + PORT);
   }
 
-  /** 恢复前的静默停止：不改变对外状态，失败只记日志。 */
-  private void runStopQuiet() {
-    if (state == ZcodeRuntimeState.STOPPED) return;
-    try {
-      String output = control.stop();
-      log.event("RECOVERY_STOP", tail(output));
-    } catch (Exception failed) {
-      log.event("RECOVERY_STOP_FAILED", String.valueOf(failed));
+  /**
+   * 停止服务并复核，但不改变对外状态。
+   *
+   * <p>"脚本说停了"不算数：还要端口关闭、页面不可达。停止未确认时调用方不得继续替换安装目录。
+   */
+  private StopReport stopService() {
+    if (state() == ZcodeRuntimeState.STOPPED && !owner.alive()) {
+      return new StopReport(StopOutcome.ALREADY_STOPPED, "stopped");
     }
+    owner.expectExit();
+    ZcodeControl.CommandResult stopped = command(control::stop);
+    if (stopped == null) return new StopReport(StopOutcome.STOP_FAILED, "exception");
+    String output = stopped.output();
+    if (stopped.timedOut()) {
+      return new StopReport(StopOutcome.STOP_FAILED, "STOP_TIMEOUT " + stopped.describe());
+    }
+    if (output.contains("REFUSED") || stopped.exitCode() == 25) {
+      return new StopReport(StopOutcome.STOP_REFUSED, tail(output));
+    }
+    if (stopped.exitCode() == 26 || output.contains("STILL_RUNNING")) {
+      return new StopReport(StopOutcome.STOP_UNCONFIRMED, tail(output));
+    }
+    if (stopped.exitCode() != 0 || !output.contains("STOPPED")) {
+      return new StopReport(StopOutcome.STOP_UNCONFIRMED, tail(output));
+    }
+    ZcodeControl.CommandResult probed = command(control::probe);
+    if (probed == null) return new StopReport(StopOutcome.STOP_UNCONFIRMED, "probe-exception");
+    boolean portOpen = "1".equals(token(probed.output(), "ZCODE_PORT_OPEN"));
+    ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
+    if (portOpen || health.healthy()) {
+      // 脚本说停了，但端口/页面还在：可能是别的进程接手了端口。不宣称成功，也不去杀它。
+      return new StopReport(
+          StopOutcome.STOP_UNCONFIRMED, "port_open=" + (portOpen ? 1 : 0) + " " + health.summary());
+    }
+    owner.release();
+    ownsService = false;
+    return new StopReport(StopOutcome.STOP_CONFIRMED, "port=" + PORT);
+  }
+
+  private void runRepair() {
+    try {
+      log.event("REPAIR_BEGIN", String.valueOf(state()));
+      StopReport stopped = stopService();
+      if (!stopped.confirmed()) {
+        // 停止未确认时绝不动安装目录：移动/删除 package 会把仍在运行的版本拆掉。
+        fail("REPAIR_STOP_UNCONFIRMED", stopped.outcome() + " " + stopped.detail());
+        return;
+      }
+      runStart("repair", false);
+      if (state() == ZcodeRuntimeState.READY) {
+        releaseCheckpoint();
+        return;
+      }
+      String reason = detail();
+      if (!reinstallHelps(reason)) {
+        log.event("REPAIR_REINSTALL_SKIPPED", reason);
+        return;
+      }
+      log.event("REPAIR_REINSTALL", reason);
+      checkpoint();
+      runStart("repair-install", true);
+      if (state() == ZcodeRuntimeState.READY) {
+        releaseCheckpoint();
+      } else {
+        // 验收没通过就保留 package.keep：回退能力不能在服务健康之前被清掉。
+        log.event("REPAIR_KEEP_BACKUP", detail());
+      }
+    } catch (Throwable failure) {
+      fail("REPAIR_EXCEPTION", describe(failure));
+    }
+  }
+
+  /** 这些原因重装帮不上忙：装得再干净也解决不了端口被别人占、Guest 不可用或磁盘不足。 */
+  private static boolean reinstallHelps(String reason) {
+    String code = safe(reason);
+    if (code.startsWith("GUEST_")
+        || code.startsWith("PORT_CONFLICT")
+        || code.startsWith("NODE_TOO_OLD")
+        || code.startsWith("DISK_LOW")
+        || code.startsWith("REPAIR_STOP_UNCONFIRMED")) {
+      return false;
+    }
+    return true;
+  }
+
+  private void checkpoint() {
+    ZcodeControl.CommandResult kept = command(control::checkpoint);
+    if (kept == null || !kept.completed()) {
+      log.event("CHECKPOINT_FAILED", kept == null ? "exception" : kept.describe());
+      return;
+    }
+    log.event("CHECKPOINT", tail(kept.output()));
+  }
+
+  private void releaseCheckpoint() {
+    ZcodeControl.CommandResult released = command(control::releaseCheckpoint);
+    if (released == null || !released.completed()) {
+      log.event("CHECKPOINT_RELEASE_FAILED", released == null ? "exception" : released.describe());
+      return;
+    }
+    log.event("CHECKPOINT_RELEASED", tail(released.output()));
   }
 
   private void runRefresh() {
@@ -490,7 +809,7 @@ public final class ZcodeRuntimeManager {
   private void runRecover(String reason) {
     if (userStopped) return;
     ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
-    if (health.healthy()) {
+    if (health.healthy() && (!ownsService || owner.alive())) {
       // 只有页面层坏了：保留 Runtime，交给 Activity 重新加载页面。
       if (state != ZcodeRuntimeState.READY) transition(ZcodeRuntimeState.READY, "recover-page");
       log.event("RECOVER_PAGE_ONLY", safe(reason));
@@ -499,8 +818,36 @@ public final class ZcodeRuntimeManager {
     if (state.canTransitionTo(ZcodeRuntimeState.DEGRADED)) {
       transition(ZcodeRuntimeState.DEGRADED, "recover " + safe(reason));
     }
-    runStopQuiet();
+    StopReport stopped = stopService();
+    if (!stopped.confirmed()) {
+      fail("RECOVERY_STOP_UNCONFIRMED", stopped.outcome() + " " + stopped.detail());
+      return;
+    }
     runStart("recovery", false);
+  }
+
+  /** 进程退出事件：只负责把事实搬回状态机，真正的恢复走有界恢复预算。 */
+  private void handleServiceExit(ZcodeProcessOwner.Exit exit) {
+    if (exit == null) return;
+    if (exit.generation() != owner.generation()) return;
+    if (exit.expected()) {
+      log.event("SERVICE_EXIT_EXPECTED", exit.describe());
+      return;
+    }
+    try {
+      ops.execute(
+          () -> {
+            if (!state().isServing()) return;
+            if (isUserStopped()) return;
+            if (exit.generation() != owner.generation()) return;
+            if (owner.alive()) return;
+            log.event("PROCESS_EXIT", exit.describe());
+            transition(ZcodeRuntimeState.DEGRADED, "PROCESS_EXITED " + exit.describe());
+            recover("process-exit");
+          });
+    } catch (RejectedExecutionException stopping) {
+      // 已经在退出：不再调度恢复。
+    }
   }
 
   // ------------------------------------------------------------------ 状态与工具
@@ -524,7 +871,67 @@ public final class ZcodeRuntimeManager {
   private void fail(String code, String extra) {
     String text = code + (extra == null || extra.isEmpty() ? "" : " " + extra);
     log.event("FAIL", text);
-    transition(ZcodeRuntimeState.FAILED, text);
+    transition(ZcodeRuntimeState.FAILED, SensitiveData.redact(text));
+  }
+
+  /** 执行一条短命控制命令；异常折成 {@code null}，由调用方给出这一层的专用失败码。 */
+  private ZcodeControl.CommandResult command(Command call) {
+    try {
+      return call.run();
+    } catch (IOException | RuntimeException failed) {
+      log.event("COMMAND_FAILED", describe(failed));
+      return null;
+    }
+  }
+
+  private boolean pageReachable() {
+    try {
+      ZcodeHealth.Response response = fetch.get(BASE_URL);
+      return response != null
+          && response.status() == 200
+          && ZcodeHealth.looksLikeZcode(response.body());
+    } catch (Exception unreachable) {
+      return false;
+    }
+  }
+
+  /** App 侧完整检查：一次页面 + 首页引用的第一个本地脚本。 */
+  private AppFacts appFacts() {
+    int[] status = {0};
+    int[] assetStatus = {0};
+    boolean[] marker = {false};
+    ZcodeHealth.Fetch recorder =
+        url -> {
+          ZcodeHealth.Response response = fetch.get(url);
+          if (response != null) {
+            if (BASE_URL.equals(url)) {
+              status[0] = response.status();
+              marker[0] = ZcodeHealth.looksLikeZcode(response.body());
+            } else if (assetStatus[0] == 0) {
+              assetStatus[0] = response.status();
+            }
+          }
+          return response;
+        };
+    ZcodeHealth.Result result = ZcodeHealth.check(recorder, BASE_URL);
+    String asset =
+        result.assetReady() ? "ok" : (assetStatus[0] > 0 ? "http" + assetStatus[0] : "fail");
+    String error = result.reason() == null ? "" : result.reason();
+    return new AppFacts(status[0], error, marker[0], asset, result.healthy());
+  }
+
+  private String processState() {
+    return ownsService ? owner.describe() : "external " + owner.describe();
+  }
+
+  private static long nowMs() {
+    return System.nanoTime() / 1_000_000L;
+  }
+
+  private static String describe(Throwable failure) {
+    String text = failure.getMessage();
+    String name = failure.getClass().getSimpleName();
+    return SensitiveData.redact(text == null || text.isEmpty() ? name : name + ": " + text);
   }
 
   private static String safe(String value) {

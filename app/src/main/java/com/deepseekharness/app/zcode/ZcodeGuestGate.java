@@ -7,6 +7,10 @@ import android.content.Context;
  *
  * <p>ZCode 依赖共享 Ubuntu 环境，不依赖 DSH 的聊天 Web 服务。维护、停止或待恢复时直接拒绝，
  * 避免和备份/升级抢同一套 rootfs，也避免"装完才发现环境不可用"。
+ *
+ * <p>状态取不到时<b>不再</b>放行：Guest 检查抛异常意味着无法判断环境是否正在被维护、迁移或修复，
+ * 此时继续启动会在一个状态不明的 rootfs 上写文件、起进程。这里明确返回 {@code CHECK_FAILED}，
+ * 由上层显示这条原因，而不是把异常吞掉当作"没问题"。
  */
 public final class ZcodeGuestGate implements ZcodeRuntimeManager.GuestGate {
 
@@ -31,8 +35,8 @@ public final class ZcodeGuestGate implements ZcodeRuntimeManager.GuestGate {
         return "NEEDS_RECOVERY";
       }
     } catch (Throwable unavailable) {
-      // 状态取不到时不在前置条件上拦人：真正的失败会由启动脚本原样报出来。
-      return null;
+      // 状态不明时不能默认继续：Guest 可能正在迁移/修复，写入会毁掉进行中的事务。
+      return "CHECK_FAILED";
     }
     return null;
   }

@@ -15,9 +15,17 @@ import java.util.concurrent.TimeUnit;
 /**
  * 在共享 Ubuntu Guest 内执行 ZCode 脚本。
  *
- * <p>每次调用都先重写资产脚本再执行：升级后跑的永远是 APK 里的版本，不会留着上一版脚本
- * 在 Guest 里继续用旧规则判断进程。所有命令都在 {@code /root/.zcode-cli} 下执行，不碰 DSH
- * 的目录与端口。
+ * <p>每次调用都先重写资产脚本再执行：升级后跑的永远是 APK 里的版本，不会留着上一版脚本在 Guest
+ * 里继续用旧规则判断进程。所有命令都在 {@code /root/.zcode-cli} 下执行，不碰 DSH 的目录与端口。
+ *
+ * <p>两类调用严格分开：
+ *
+ * <ul>
+ *   <li>{@link #exec(String, long)} 用于 inspect/install/start/stop/probe 这类短命命令：有超时，超时
+ *       就强杀，并把退出码、超时标记和耗时一起交回调用方；
+ *   <li>{@link #launchService()} 用于 Node Web 服务：<b>不</b>经过这里的超时逻辑，直接把 proot 进程
+ *       交给 {@link ZcodeProcessOwner}。用它执行 {@code waitFor} 加超时强杀等于把服务打死。
+ * </ul>
  */
 public final class ZcodeGuestControl implements ZcodeControl {
 
@@ -25,11 +33,15 @@ public final class ZcodeGuestControl implements ZcodeControl {
   static final String START_SCRIPT = "zcode-start.sh";
   static final String INSTALL_SCRIPT = "zcode-install.sh";
 
+  /** 控制进程被强杀后，等待它真正结束的上限；确认不了就明确报出来，不假装干净。 */
+  private static final long TERMINATION_WAIT_MS = TimeUnit.SECONDS.toMillis(5);
+
   private static final long INSPECT_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(90);
   private static final long INSTALL_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(30);
-  private static final long START_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(4);
+  private static final long PRECHECK_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(120);
   private static final long STOP_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(90);
   private static final long PROBE_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(60);
+  private static final long CHECKPOINT_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(3);
 
   private final Context context;
 
@@ -38,63 +50,116 @@ public final class ZcodeGuestControl implements ZcodeControl {
   }
 
   @Override
-  public String inspect() throws IOException {
+  public CommandResult inspect() throws IOException {
     return script(START_SCRIPT, "inspect", INSPECT_TIMEOUT_MS);
   }
 
   @Override
-  public String install() throws IOException {
+  public CommandResult install() throws IOException {
     // 只有"没装好"或"用户点修复"才会走到这里；强制走完整校验与临时目录切换，
     // 避免半成品被 .ready 当成已安装。
     return script(INSTALL_SCRIPT, "", INSTALL_TIMEOUT_MS, "ZCODE_FORCE=1 ");
   }
 
   @Override
-  public String start() throws IOException {
-    return script(START_SCRIPT, "start", START_TIMEOUT_MS);
+  public CommandResult start() throws IOException {
+    // 只做启动前判定（复用 / 端口冲突 / 可以新起），不拉起服务本身。
+    return script(START_SCRIPT, "start", PRECHECK_TIMEOUT_MS);
   }
 
   @Override
-  public String stop() throws IOException {
+  public CommandResult stop() throws IOException {
     return script(START_SCRIPT, "stop", STOP_TIMEOUT_MS);
   }
 
   @Override
-  public String probe() throws IOException {
+  public CommandResult probe() throws IOException {
     return script(START_SCRIPT, "probe", PROBE_TIMEOUT_MS);
   }
 
+  /**
+   * 交出前台 Node Web 服务进程。
+   *
+   * <p>脚本的 {@code serve} 分支用 {@code exec node …} 把容器主进程替换成 Node：退出码就是 Node 的
+   * 退出码，信号也能直达。这里只负责把 proot 进程交出去，不等待、不设超时。
+   */
+  @Override
+  public Process launchService() throws IOException {
+    ProotBootstrap boot = new ProotBootstrap(context, false);
+    return boot.execRootfs(serveCommand(readAsset(START_SCRIPT)), Map.of());
+  }
+
+  @Override
+  public CommandResult checkpoint() throws IOException {
+    // 同文件系统硬链接副本：几乎不占空间，但能在新版本装坏时把旧安装搬回来。
+    // 只在没有现成副本时创建，绝不覆盖已有回退目录。
+    String command =
+        "Z="
+            + HOME
+            + "; if [ ! -d \"$Z/package\" ]; then echo CHECKPOINT_SKIPPED_NOTHING_INSTALLED;"
+            + " elif [ -e \"$Z/package.keep\" ]; then echo CHECKPOINT_KEPT;"
+            + " elif cp -al \"$Z/package\" \"$Z/package.keep\" 2>/dev/null; then"
+            + " echo CHECKPOINT_OK; else rm -rf \"$Z/package.keep\"; echo CHECKPOINT_FAILED; fi";
+    return exec(command, CHECKPOINT_TIMEOUT_MS);
+  }
+
+  @Override
+  public CommandResult releaseCheckpoint() throws IOException {
+    String command = "rm -rf " + HOME + "/package.keep && echo CHECKPOINT_RELEASED";
+    return exec(command, TimeUnit.SECONDS.toMillis(60));
+  }
+
   /** 把资产脚本写到 Guest 再执行；脚本内容随 APK 走，不读用户可改的副本。 */
-  private String script(String asset, String argument, long timeoutMs) throws IOException {
+  private CommandResult script(String asset, String argument, long timeoutMs) throws IOException {
     return script(asset, argument, timeoutMs, "");
   }
 
-  private String script(String asset, String argument, long timeoutMs, String environment)
+  private CommandResult script(String asset, String argument, long timeoutMs, String environment)
       throws IOException {
-    String body = readAsset(asset);
-    String encoded =
-        android.util.Base64.encodeToString(
-            body.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
-    String path = HOME + "/" + asset;
     String command =
-        "mkdir -p "
-            + HOME
-            + " && printf '%s' '"
-            + encoded
-            + "' | base64 -d > "
-            + path
-            + " && chmod +x "
-            + path
+        writeCommand(readAsset(asset), HOME + "/" + asset)
             + " && "
             + environment
             + "bash "
-            + path
+            + HOME
+            + "/"
+            + asset
             + (argument.isEmpty() ? "" : " " + argument);
     return exec(command, timeoutMs);
   }
 
-  /** 执行并回收全部输出；超时就杀，绝不无限等。输出有界，避免异常进程刷爆内存。 */
-  private String exec(String command, long timeoutMs) throws IOException {
+  /** 同一个写入逻辑：base64 传输避免引号/换行在 proot 参数里被解释。 */
+  private String writeCommand(String body, String path) {
+    String encoded =
+        android.util.Base64.encodeToString(
+            body.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+    return "mkdir -p "
+        + HOME
+        + " && printf '%s' '"
+        + encoded
+        + "' | base64 -d > "
+        + path
+        + " && chmod +x "
+        + path;
+  }
+
+  private String serveCommand(String body) {
+    return writeCommand(body, HOME + "/" + START_SCRIPT)
+        + " && bash "
+        + HOME
+        + "/"
+        + START_SCRIPT
+        + " serve";
+  }
+
+  /**
+   * 执行短命命令并回收全部输出。
+   *
+   * <p>超时一定强杀并标记 {@code timedOut}；强杀之后还要确认控制进程真的结束，确认不了就在输出里
+   * 留下 {@code TERMINATION_UNCONFIRMED}，不把"没杀干净"报成"已完成"。
+   */
+  private CommandResult exec(String command, long timeoutMs) throws IOException {
+    long startedAt = System.nanoTime();
     ProotBootstrap boot = new ProotBootstrap(context, false);
     Process process = boot.execRootfs(command, Map.of());
     StringBuilder output = new StringBuilder();
@@ -118,16 +183,36 @@ public final class ZcodeGuestControl implements ZcodeControl {
             "zcode-control-reader");
     reader.setDaemon(true);
     reader.start();
+    boolean timedOut = false;
+    int exitCode;
     try {
-      if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) process.destroyForcibly();
+      if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+        timedOut = true;
+        process.destroyForcibly();
+        if (!process.waitFor(TERMINATION_WAIT_MS, TimeUnit.MILLISECONDS)) {
+          append(output, "TERMINATION_UNCONFIRMED");
+        }
+      }
       reader.join(2_000);
+      exitCode = timedOut ? -1 : process.exitValue();
     } catch (InterruptedException interrupted) {
       process.destroyForcibly();
       Thread.currentThread().interrupt();
       throw new IOException("INTERRUPTED", interrupted);
     }
+    long elapsedMs = Math.max(0L, (System.nanoTime() - startedAt) / 1_000_000L);
+    String text;
     synchronized (output) {
-      return output.toString();
+      text = output.toString();
+    }
+    return timedOut
+        ? CommandResult.timedOut(text, elapsedMs)
+        : new CommandResult(text, exitCode, false, elapsedMs);
+  }
+
+  private static void append(StringBuilder output, String line) {
+    synchronized (output) {
+      output.append(line).append('\n');
     }
   }
 
