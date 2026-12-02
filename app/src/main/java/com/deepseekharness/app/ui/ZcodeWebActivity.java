@@ -736,7 +736,9 @@ public final class ZcodeWebActivity extends ComponentActivity {
     }
     if (runtime == null) return;
     reloadAfterWorkspaceChange = true;
-    toast(UiText.format("项目目录已设为 %s，正在重启 ZCode 服务…", path));
+    String template =
+        UiText.choose("项目目录已设为 %s，正在重启 ZCode 服务…", "Workspace set to %s; restarting ZCode…");
+    toast(template.replace("%s", path));
     runtime.restart();
   }
 
