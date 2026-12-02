@@ -487,7 +487,17 @@ public final class ZcodeRuntimeManager {
       fail("NODE_TOO_OLD", node);
       return;
     }
-    boolean installed = "ready".equals(token(inspected.output(), "ZCODE_INSTALL"));
+    // 只有 ready 才算已安装：outdated 说明文件完整但版本不是期望值，必须走一次重装，
+    // 否则改 RUNTIME_VERSION 对已有 .ready 的设备完全不生效。
+    String installState = token(inspected.output(), "ZCODE_INSTALL");
+    String installedVersion = token(inspected.output(), "ZCODE_INSTALLED_VERSION");
+    String targetVersion = token(inspected.output(), "ZCODE_TARGET_VERSION");
+    boolean installed = "ready".equals(installState);
+    if ("outdated".equals(installState)) {
+      String from = installedVersion.isEmpty() ? "unknown" : installedVersion;
+      String to = targetVersion.isEmpty() ? "unknown" : targetVersion;
+      log.event("RUNTIME_OUTDATED", from + " -> " + to);
+    }
     if (!installed || forceInstall) {
       long disk = number(token(inspected.output(), "ZCODE_DISK_KB"));
       if (disk > 0 && disk < INSTALL_DISK_KB) {
@@ -510,7 +520,8 @@ public final class ZcodeRuntimeManager {
         fail("INSTALL_FAILED", installedResult.describe() + " " + tail(installedResult.output()));
         return;
       }
-      log.event("INSTALL_DONE", forceInstall ? "repair" : "install");
+      String mode = forceInstall ? "repair" : "install";
+      log.event("INSTALL_DONE", targetVersion.isEmpty() ? mode : mode + " version=" + targetVersion);
     }
 
     transition(ZcodeRuntimeState.STARTING, "start");

@@ -8,18 +8,80 @@
 #   * 下载先写 .part，校验通过才改名，半个包不会被当成已下载；
 #   * 有 npm 元数据时核对 dist.integrity，没有就至少验证 tar 完整；
 #   * 解包、postinstall 全在 staging 目录，成功后才替换原安装，失败保留旧版本；
+#   * 跳过安装只看"文件完整 + package.json 版本等于期望版本"，.ready 单凭自身不构成完成；
 #   * 安装期间用目录锁互斥，不并发跑两份。
 set -u
 
 export PATH="/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
 
 Z="${ZCODE_HOME:-/root/.zcode-cli}"
+# 期望版本：正常路径由 ZcodeGuestControl 通过 ZCODE_VERSION 显式传入，这里的默认值只服务
+# 手工执行。两边必须一致，tools/test-zcode-runtime-version.py 会断言这一点。
 V="${ZCODE_VERSION:-3.17.1}"
 PRIMARY="https://registry.npmjs.org/@ljwei-stak/zcode-cli/-/zcode-cli-$V.tgz"
 MIRROR="https://registry.npmmirror.com/@ljwei-stak/zcode-cli/-/zcode-cli-$V.tgz"
 META="https://registry.npmjs.org/@ljwei-stak/zcode-cli/$V"
+MARK="$Z/.installed-version"
 NEED_KB=1500000
 say() { echo "[zcode] $*"; }
+
+# 只从 package.json 读版本：.ready 只是一个"上次装完了"的旗标，不携带版本信息，
+# 单看它无法发现"APK 换了期望版本、设备上还是旧运行时"。
+pkg_version() {
+  local file="$Z/package/package.json"
+  [ -f "$file" ] || return 0
+  if [ -n "${NODE:-}" ]; then
+    "$NODE" -e 'try{const p=require(process.argv[1]);process.stdout.write(String(p.version||""))}catch(e){}' \
+      "$file" 2>/dev/null && return 0
+  fi
+  sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -1
+}
+
+mark_installed_version() {
+  printf '%s\n' "$1" > "$MARK.tmp" 2>/dev/null \
+    && mv -f "$MARK.tmp" "$MARK" 2>/dev/null \
+    && say "VERSION_MARK $1"
+}
+
+marked_version() {
+  [ -f "$MARK" ] || return 0
+  tr -d '[:space:]' < "$MARK" 2>/dev/null || true
+}
+
+# 安装判定。READY 只有在"文件完整 + 实际版本等于期望版本"时成立；
+# OUTDATED 表示旧运行时还完整可用，可以继续跑，但必须升级。
+install_state() {
+  if [ ! -f "$Z/.ready" ] || [ ! -f "$Z/package/bin/zcode.mjs" ] \
+    || [ ! -f "$Z/package/runtime/server/entry-http.js" ]; then
+    echo "INCOMPLETE"
+    return 0
+  fi
+  local have
+  have=$(pkg_version)
+  if [ -z "$have" ]; then
+    echo "UNKNOWN"
+    return 0
+  fi
+  if [ "$have" = "$V" ]; then
+    echo "READY $have"
+  else
+    echo "OUTDATED $have"
+  fi
+}
+
+# --check / --version：只读判定，不下载、不加锁、不写任何文件。供测试与排障使用。
+case "${1:-}" in
+  --check|--version)
+    NODE=$(command -v node 2>/dev/null || true)
+    STATE=$(install_state)
+    echo "ZCODE_TARGET $V"
+    echo "ZCODE_STATE $STATE"
+    case "$STATE" in
+      READY*) exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+esac
 
 mkdir -p "$Z" || { say "MKDIR_FAILED"; exit 10; }
 cd "$Z" || { say "CD_FAILED"; exit 10; }
@@ -45,10 +107,25 @@ if [ "$MAJOR" -lt 24 ] || { [ "$MAJOR" -eq 24 ] && [ "$MINOR" -lt 14 ]; }; then
   exit 13
 fi
 
-if [ "${ZCODE_FORCE:-0}" != "1" ] && [ -f "$Z/.ready" ] \
-  && [ -f "$Z/package/bin/zcode.mjs" ] && [ -f "$Z/package/runtime/server/entry-http.js" ]; then
-  say "RUNTIME_READY $NV"
-  exit 0
+if [ "${ZCODE_FORCE:-0}" != "1" ]; then
+  STATE=$(install_state)
+  case "$STATE" in
+    READY*)
+      HAVE=${STATE#READY }
+      # 老安装器只写 .ready；标记缺失时补写，不为此重装 500MB。
+      if [ "$(marked_version)" != "$HAVE" ]; then
+        mark_installed_version "$HAVE"
+      fi
+      say "RUNTIME_READY $NV version=$HAVE"
+      exit 0
+      ;;
+    OUTDATED*)
+      say "VERSION_UPDATE installed=${STATE#OUTDATED } want=$V"
+      ;;
+    *)
+      say "INSTALL_INCOMPLETE state=$STATE"
+      ;;
+  esac
 fi
 
 FREE_KB=$(df -Pk "$Z" 2>/dev/null | awk 'NR==2{print $4}')
@@ -143,6 +220,7 @@ fi
 rm -rf "$Z/stage" "$Z/package.old" "$Z/pkg.tgz" "$Z/package/payload/zcode-runtime.tar.gz"
 rm -f "$Z/.ready"
 touch "$Z/.ready" 2>/dev/null || { say "READY_MARK_FAILED"; exit 20; }
+mark_installed_version "$V"
 
 say "INSTALL_OK $V (node $NV)"
 exit 0

@@ -40,6 +40,15 @@ public final class ZcodeGuestControl implements ZcodeControl {
   static final String INSTALL_SCRIPT = "zcode-install.sh";
 
   /**
+   * 内置 ZCode 运行时的期望版本，安装与版本判定都以它为准。
+   *
+   * <p>必须与 {@code app/src/main/assets/zcode-install.sh} 里 {@code ZCODE_VERSION} 的默认值一致：
+   * 脚本默认值只服务手工执行，Android 侧始终显式传入这里的值。两边一旦漂移，设备会反复重装同一个
+   * 版本或永远不升级，所以 {@code tools/test-zcode-runtime-version.py} 会断言二者相等。
+   */
+  static final String RUNTIME_VERSION = "3.17.1";
+
+  /**
    * ZCode 所有 Guest 操作固定强制 PRoot。用常量而非读取全局设置：{@code settings.proroot} 无论开或关，
    * 都不改变 ZCode 的运行方式，也不会把用户偏好写回。单元测试据此断言"Proroot 配置不影响 ZCode"。
    */
@@ -74,14 +83,20 @@ public final class ZcodeGuestControl implements ZcodeControl {
 
   @Override
   public CommandResult inspect() throws IOException {
-    return script(START_SCRIPT, "inspect", INSPECT_TIMEOUT_MS);
+    // 带上期望版本：脚本据此区分 ready / outdated。不带的话只凭 .ready 判定，
+    // 改版本固定值后设备会一直停在旧运行时。
+    return script(START_SCRIPT, "inspect", INSPECT_TIMEOUT_MS, versionEnv());
   }
 
   @Override
   public CommandResult install() throws IOException {
     // 只有"没装好"或"用户点修复"才会走到这里；强制走完整校验与临时目录切换，
     // 避免半成品被 .ready 当成已安装。
-    return script(INSTALL_SCRIPT, "", INSTALL_TIMEOUT_MS, "ZCODE_FORCE=1 ");
+    return script(INSTALL_SCRIPT, "", INSTALL_TIMEOUT_MS, "ZCODE_FORCE=1 " + versionEnv());
+  }
+
+  private static String versionEnv() {
+    return "ZCODE_VERSION=" + RUNTIME_VERSION + " ";
   }
 
   @Override

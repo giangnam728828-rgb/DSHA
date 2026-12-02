@@ -7,7 +7,7 @@
 #   serve   （长期）前台运行 Node Web 服务，exec 成容器主进程；由 Java 侧 ProcessOwner 持有。
 #   stop    先核验身份再停止；身份无法确认时拒绝，绝不按端口或进程名杀
 #   probe   只读：端口、进程身份、页面健康
-#   inspect 只读：Node 版本、安装完整性、可用空间
+#   inspect 只读：Node 版本、安装完整性、已安装/期望版本、可用空间
 #
 # 就绪判定不看端口监听，而是真的发一次 HTTP GET，确认状态码与 ZCode 页面标识。
 # 进程身份 = PID + 内核出生时刻 + 工作目录 + 完整命令行；PID 只当查找线索。
@@ -218,19 +218,33 @@ write_record() {
 }
 
 cmd_inspect() {
-  local node nv inst disk
+  local node nv inst disk want have
   node=$(command -v node 2>/dev/null || true)
   nv=""
   if [ -n "$node" ]; then nv=$("$node" -p "process.versions.node" 2>/dev/null || true); fi
+  # 已安装版本只认 package.json；.ready 只说明上次装完，不携带版本。
+  have=""
+  if [ -n "$node" ] && [ -f "$Z/package/package.json" ]; then
+    have=$("$node" -e 'try{const p=require(process.argv[1]);process.stdout.write(String(p.version||""))}catch(e){}' \
+      "$Z/package/package.json" 2>/dev/null || true)
+  fi
+  want="${ZCODE_VERSION:-}"
   inst="missing"
   if [ -f "$Z/.ready" ] && [ -f "$Z/package/bin/zcode.mjs" ] \
     && [ -f "$Z/package/runtime/server/entry-http.js" ]; then
     inst="ready"
+    # 期望版本与已安装版本不一致时明确报 outdated：调用方据此重装，
+    # 不能因为 .ready 存在就跳过，否则改版本固定值不会生效。
+    if [ -n "$want" ] && [ -n "$have" ] && [ "$have" != "$want" ]; then
+      inst="outdated"
+    fi
   fi
   disk=$(df -Pk "$Z" 2>/dev/null | awk 'NR==2{print $4}')
   echo "ZCODE_HOME $Z"
   echo "ZCODE_NODE ${nv:-none}"
   echo "ZCODE_INSTALL $inst"
+  echo "ZCODE_INSTALLED_VERSION ${have:-none}"
+  echo "ZCODE_TARGET_VERSION ${want:-none}"
   echo "ZCODE_DISK_KB ${disk:-0}"
 }
 
