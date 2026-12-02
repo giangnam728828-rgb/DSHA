@@ -38,7 +38,9 @@ public final class ZcodeRuntimeManagerTest {
           + "ZCODE_ARG bin/zcode.mjs\n"
           + "ZCODE_ARG --web\n"
           + "ZCODE_ARG --port\n"
-          + "ZCODE_ARG 3030\n";
+          + "ZCODE_ARG 3030\n"
+          + "ZCODE_HOST_ALIAS_DISK patched\n"
+          + "ZCODE_HOST_ALIAS_PROCESS loaded\n";
 
   private static final String IDLE = "SERVER_IDLE 3030";
 
@@ -46,11 +48,21 @@ public final class ZcodeRuntimeManagerTest {
 
   private static final class Control implements ZcodeControl {
     final List<String> calls = new CopyOnWriteArrayList<>();
-    volatile String inspect = "ZCODE_NODE 24.14.0\nZCODE_INSTALL ready\nZCODE_DISK_KB 9999999";
+    volatile String inspect =
+        "ZCODE_NODE 24.14.0\nZCODE_INSTALL ready\nZCODE_DISK_KB 9999999\n"
+            + "ZCODE_HOST_ALIAS_DISK patched\nZCODE_HOST_ALIAS_PROCESS loaded";
     volatile CommandResult installResult = CommandResult.ok("INSTALL_OK 3.17.1", 10);
     volatile CommandResult startResult = CommandResult.ok(IDLE, 10);
     volatile CommandResult stopResult = CommandResult.ok("STOPPED", 10);
     volatile CommandResult probeResult = CommandResult.ok(PROBE, 10);
+
+    /** 依次取用的预检结果；用完后回落到 {@link #startResult}。 */
+    final java.util.Deque<CommandResult> startResults =
+        new java.util.concurrent.ConcurrentLinkedDeque<>();
+
+    /** 预检返回后执行的一次性钩子：测试用它在中途翻转页面可达性。 */
+    volatile Runnable onStart;
+
     volatile ZcodeFakeProcess process;
     volatile Supplier<ZcodeFakeProcess> factory;
     volatile IOException launchFailure;
@@ -74,7 +86,10 @@ public final class ZcodeRuntimeManagerTest {
     public CommandResult start() {
       calls.add("start");
       pause();
-      return startResult;
+      Runnable hook = onStart;
+      if (hook != null) hook.run();
+      CommandResult queued = startResults.poll();
+      return queued == null ? startResult : queued;
     }
 
     @Override
@@ -264,7 +279,8 @@ public final class ZcodeRuntimeManagerTest {
   @Test
   public void existingZcodeInstanceIsReused() throws Exception {
     Control control = new Control();
-    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
+    control.startResult =
+        CommandResult.ok("SERVER_ALREADY_RUNNING_PATCHED 3030\nZCODE_PID 4242", 10);
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
     assertEquals(ZcodeRuntimeState.READY, manager.state());
@@ -298,7 +314,8 @@ public final class ZcodeRuntimeManagerTest {
   public void identityMismatchIsDegradedNotReady() throws Exception {
     Control control = new Control();
     // 外部进程必须过完整的 Guest 身份核验；身份不匹配时不能认领，即使页面 HTTP 200。
-    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
+    control.startResult =
+        CommandResult.ok("SERVER_ALREADY_RUNNING_PATCHED 3030\nZCODE_PID 4242", 10);
     control.probeResult =
         CommandResult.ok(PROBE.replace("/root/.zcode-cli/package", "/root/dsh"), 5);
     build(control, new Http(), new Gate(), null);
@@ -427,7 +444,8 @@ public final class ZcodeRuntimeManagerTest {
   public void stopRefusedIsNotReportedAsStopped() throws Exception {
     Control control = new Control();
     // 外部进程：复用一个已确认的 ZCode 实例，本 App 不持有句柄，停止必须走 Guest 身份核验。
-    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
+    control.startResult =
+        CommandResult.ok("SERVER_ALREADY_RUNNING_PATCHED 3030\nZCODE_PID 4242", 10);
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
     control.stopResult = CommandResult.failed("STOP_REFUSED IDENTITY_CHANGED", 25, 10);
@@ -472,7 +490,8 @@ public final class ZcodeRuntimeManagerTest {
   public void stopKillsNothingWhenIdentityCannotBeConfirmed() throws Exception {
     Control control = new Control();
     // 外部进程身份不明：不持有句柄，Guest stop 拒绝，绝不按端口杀进程。
-    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
+    control.startResult =
+        CommandResult.ok("SERVER_ALREADY_RUNNING_PATCHED 3030\nZCODE_PID 4242", 10);
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
     control.stopResult = CommandResult.failed("STOP_REFUSED PORT_OCCUPIED_BY_OTHER", 25, 10);
@@ -736,7 +755,9 @@ public final class ZcodeRuntimeManagerTest {
           + "ZCODE_PAGE ok\n"
           + "ZCODE_HTTP 200\n"
           + "ZCODE_RECORD_PRESENT 0\n"
-          + "ZCODE_IDENTITY_STATUS NO_PROCESS_MATCH\n";
+          + "ZCODE_IDENTITY_STATUS NO_PROCESS_MATCH\n"
+          + "ZCODE_HOST_ALIAS_DISK patched\n"
+          + "ZCODE_HOST_ALIAS_PROCESS loaded\n";
 
   /** 用例 A：自有进程存活、Guest PID 不可用、页面全部健康 → READY，且身份标记为 Java 管理。 */
   @Test
@@ -875,6 +896,165 @@ public final class ZcodeRuntimeManagerTest {
     manager.handleServiceExitForTest(expected);
     assertEquals(ZcodeRuntimeState.READY, manager.state());
     assertEquals(startsBefore, count(control.calls, "start"));
+  }
+
+  // ------------------------------------------------------------------ 补丁代际（P0-1~P0-4）
+
+  /**
+   * 用例 F-1：磁盘补丁缺失时，身份与页面都健康的自有进程也不能进入 READY。
+   *
+   * <p>旧实现只看 PROCESS_OK + HTTP 200 就复用，于是 APK 更新后继续跑没加载补丁的旧 Node。
+   */
+  @Test
+  public void missingHostAliasNeverBecomesReady() throws Exception {
+    Control control = new Control();
+    control.process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.inspect =
+        "ZCODE_NODE 24.14.0\nZCODE_INSTALL ready\nZCODE_DISK_KB 9999999\n"
+            + "ZCODE_HOST_ALIAS_DISK missing\nZCODE_HOST_ALIAS_PROCESS unknown";
+    control.probeResult =
+        CommandResult.ok(
+            PROBE
+                .replace("ZCODE_HOST_ALIAS_DISK patched", "ZCODE_HOST_ALIAS_DISK missing")
+                .replace("ZCODE_HOST_ALIAS_PROCESS loaded", "ZCODE_HOST_ALIAS_PROCESS unknown"),
+            10);
+    build(control, new Http(), new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.FAILED, manager.state());
+    assertTrue(manager.detail().contains("HOST_ALIAS_NOT_LOADED"));
+    assertTrue(manager.detail().contains("alias_disk=missing"));
+  }
+
+  /**
+   * 用例 F-2：locallyOwned() 不能绕过补丁检查。
+   *
+   * <p>自有进程仍然活着、页面也正常，但磁盘补丁代际与运行进程对不上（stale）：必须安全停止旧
+   * 进程后重建，而不是 verifyServing 直接复用。
+   */
+  @Test
+  public void staleAliasOnOwnedProcessForcesRestart() throws Exception {
+    Control control = new Control();
+    control.process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    Http http = new Http();
+    build(control, http, new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+    int launchesBefore = count(control.calls, "launch");
+
+    // 磁盘已打补丁，但当前进程的启动代次早于补丁：进程侧只能是 stale。
+    control.inspect =
+        "ZCODE_NODE 24.14.0\nZCODE_INSTALL ready\nZCODE_DISK_KB 9999999\n"
+            + "ZCODE_HOST_ALIAS_DISK patched\nZCODE_HOST_ALIAS_PROCESS stale";
+    control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 0", 10);
+    http.down = true; // 停止复核：端口已关、页面不可达
+    // 旧进程被安全停止后，重启必须拉起一个全新的进程句柄。
+    control.process = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.onStart =
+        () -> {
+          http.down = false;
+          control.probeResult = CommandResult.ok(PROBE, 10);
+        };
+    manager.start().get(10, TimeUnit.SECONDS);
+
+    assertEquals(launchesBefore + 1, count(control.calls, "launch"));
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+  }
+
+  /** 用例 F-3：旧协议只回 SERVER_ALREADY_RUNNING，同样不能当成"已复用"。 */
+  @Test
+  public void legacyAlreadyRunningTokenCannotBypassPatchCheck() throws Exception {
+    Control control = new Control();
+    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING 3030\nZCODE_PID 4242", 10);
+    control.stopResult = CommandResult.ok("STOPPED", 10);
+    control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 0", 10);
+    Http http = new Http();
+    http.down = true;
+    build(control, http, new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.FAILED, manager.state());
+    assertTrue(manager.detail().contains("SERVER_RESTART_UNCONFIRMED"));
+    assertEquals(0, count(control.calls, "launch"));
+  }
+
+  /** 用例 A/B：脚本明确要求重启时，Java 必须先停再走新进程路径，不能直接复用。 */
+  @Test
+  public void scriptRestartRequestRestartsThenLaunchesOneNewService() throws Exception {
+    Control control = new Control();
+    control.startResults.add(
+        CommandResult.failed(
+            "SERVER_REQUIRES_RESTART 3030 alias_disk=missing alias_process=unknown\n"
+                + "HOST_ALIAS_MISSING",
+            29,
+            10));
+    control.startResults.add(CommandResult.ok(IDLE, 10));
+    control.stopResult = CommandResult.ok("STOPPED", 10);
+    control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 0", 10);
+    ZcodeFakeProcess fresh = new ZcodeFakeProcess().print("SERVER_READY 3030");
+    control.process = fresh;
+    Http http = new Http();
+    http.down = true;
+    int[] seen = {0};
+    control.onStart =
+        () -> {
+          seen[0]++;
+          if (seen[0] >= 2) {
+            http.down = false;
+            control.probeResult = CommandResult.ok(PROBE, 10);
+          }
+        };
+    build(control, http, new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+
+    assertEquals(1, count(control.calls, "stop"));
+    assertEquals(1, count(control.calls, "launch"));
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+    assertTrue(fresh.isAlive());
+  }
+
+  /** 用例 E：停止无法确认时，绝不拉起第二个 Node，也不伪造成功。 */
+  @Test
+  public void restartRequiredStopFailureNeverLaunchesSecondService() throws Exception {
+    Control control = new Control();
+    control.startResults.add(CommandResult.failed("SERVER_REQUIRES_RESTART 3030", 29, 10));
+    control.stopResult = CommandResult.failed("STOP_REFUSED IDENTITY_CHANGED", 25, 10);
+    control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 1", 10);
+    Http http = new Http();
+    build(control, http, new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+
+    assertEquals(ZcodeRuntimeState.FAILED, manager.state());
+    assertTrue(manager.detail().contains("RESTART_STOP_UNCONFIRMED"));
+    assertEquals(0, count(control.calls, "launch"));
+  }
+
+  /** 用例 C：补丁已加载且代次有效 —— 正常复用，不产生无意义重启。 */
+  @Test
+  public void patchedInstanceWithLoadedGenerationIsReusedWithoutRestart() throws Exception {
+    Control control = new Control();
+    control.startResult = CommandResult.ok("SERVER_ALREADY_RUNNING_PATCHED 3030", 10);
+    build(control, new Http(), new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+    assertEquals(0, count(control.calls, "launch"));
+    assertEquals(0, count(control.calls, "stop"));
+    assertEquals("patched", manager.diagnostics().hostAliasDisk());
+    assertEquals("loaded", manager.diagnostics().hostAliasProcess());
+  }
+
+  /** 刷新不能把"补丁代次未知"的服务拉回 READY。 */
+  @Test
+  public void refreshKeepsDegradedWhenAliasGenerationIsUnknown() throws Exception {
+    Control control = new Control();
+    control.process = new ZcodeFakeProcess();
+    Http http = new Http();
+    build(control, http, new Gate(), null);
+    manager.start().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.READY, manager.state());
+
+    control.probeResult = CommandResult.ok("ZCODE_PORT_OPEN 1\nZCODE_PAGE ok", 10);
+    manager.refresh().get(10, TimeUnit.SECONDS);
+    assertEquals(ZcodeRuntimeState.DEGRADED, manager.state());
+    assertTrue(manager.detail().contains("HOST_ALIAS_NOT_LOADED"));
   }
 
   // ------------------------------------------------------------------ 工具

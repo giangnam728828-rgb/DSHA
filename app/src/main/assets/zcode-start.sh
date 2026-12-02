@@ -24,7 +24,13 @@
 #
 # 退出码（供 Java 侧结构化判定，不再靠猜文本）：
 #   0  正常；21 安装不完整；23 已有实例但页面不健康；24 端口被别的进程占用；
-#   25 停止被拒绝；26 停止未确认；27 工作区不可用（缺失且建不出来/不可写/指向安装目录）。
+#   25 停止被拒绝；26 停止未确认；27 工作区不可用（缺失且建不出来/不可写/指向安装目录）；
+#   28 运行时补丁不可用；29 旧服务存在但补丁代际不成立，必须安全停止后重建。
+#
+# Host 补丁的两条独立事实（start/probe/serve 都会报告）：
+#   ZCODE_HOST_ALIAS_DISK     patched / missing / unavailable  —— 磁盘上的入口文件
+#   ZCODE_HOST_ALIAS_PROCESS  loaded / stale / unknown         —— 运行进程是否加载了同一份字节
+# 只有磁盘 patched 且进程 loaded 才允许复用旧服务；磁盘 marker 存在不能证明进程已加载补丁。
 set -u
 
 export PATH="/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
@@ -39,6 +45,14 @@ WS="${ZCODE_WORKSPACE:-/root/Documents}"
 BASE="http://127.0.0.1:$PORT/"
 PROBE="${TMPDIR:-/tmp}/.zcode-page-probe.html"
 REC="$Z/runtime.json"
+# 运行时入口与补丁代际记录：磁盘摘要 + 代次 + CLI 版本。
+ENTRY="$Z/package/runtime/server/entry-http.js"
+ALIAS_STATE_FILE="$Z/host-alias.state"
+ALIAS_MARKERS="DSHA_LOCAL_HOST_ALIAS DSHA_PROJECT_SAVE_NORMALIZE DSHA_REUSE_ROOT DSHA_SESSION_PROJECT_BIND"
+ALIAS_DISK="unavailable"
+ALIAS_PROCESS="unknown"
+ALIAS_GEN=0
+ALIAS_CLI_VERSION="none"
 say() { echo "[zcode] $*"; }
 
 # 工作区校验：必须存在、是目录、可写，且绝不能是 CLI 安装目录本身。
@@ -274,17 +288,100 @@ emit_identity_diagnostics() {
   echo "ZCODE_IDENTITY_REASON ${ID_REASON:-NO_PROCESS_MATCH}"
 }
 
+# 运行记录同时保存本次启动所用的补丁摘要与代次：这是"进程是否加载了当前字节"的唯一证据。
+# 记录里没有 alias_sha / alias_gen 的，一律视为代际未知，不能当成已加载。
 write_record() {
-  local pid="$1" start
+  local pid="$1" start sha
   start=$(proc_start "$pid")
   [ -n "$start" ] || return 1
+  sha=$(file_digest "$ENTRY")
   {
     echo "pid=$pid"
     echo "start=$start"
     echo "cwd=$(proc_cwd "$pid")"
     echo "port=$PORT"
+    echo "alias_sha=$sha"
+    echo "alias_gen=${ALIAS_GEN:-0}"
+    echo "cli_version=${ALIAS_CLI_VERSION:-none}"
   } > "$REC.tmp" 2>/dev/null || return 1
   mv -f "$REC.tmp" "$REC" 2>/dev/null || return 1
+}
+
+# 只读 key=value 字段；文件不存在时返回空串。
+field() {
+  local key="$1" file="$2"
+  [ -f "$file" ] || return 0
+  sed -n "s/^${key}=//p" "$file" 2>/dev/null | head -1
+}
+
+# 文件内容摘要（sha256）。取不到摘要时返回 none，调用方据此判 unknown，绝不猜成"已加载"。
+file_digest() {
+  local file="$1" out=""
+  [ -f "$file" ] || { echo none; return 0; }
+  if command -v sha256sum >/dev/null 2>&1; then
+    out=$(sha256sum "$file" 2>/dev/null | awk 'NR==1{print $1}')
+  elif command -v node >/dev/null 2>&1; then
+    out=$(node -e 'try{const c=require("node:crypto"),f=require("node:fs");process.stdout.write(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))}catch(e){process.stdout.write("")}' "$file" 2>/dev/null)
+  fi
+  case "$out" in
+    ""|*[!0-9a-f]*) echo none ;;
+    *) echo "$out" ;;
+  esac
+}
+
+# 四项补丁是否都在磁盘文件里。任一缺失即不成立（fail-closed）。
+alias_markers_present() {
+  local file="$1" marker
+  [ -f "$file" ] || return 1
+  for marker in $ALIAS_MARKERS; do
+    grep -q "$marker" "$file" 2>/dev/null || return 1
+  done
+  return 0
+}
+
+# 磁盘状态：只看文件，不证明任何运行中的进程。inspect 也用它，必须无副作用。
+alias_disk_state() {
+  ALIAS_DISK="unavailable"
+  if [ -f "$ENTRY" ]; then
+    if alias_markers_present "$ENTRY"; then ALIAS_DISK="patched"; else ALIAS_DISK="missing"; fi
+  fi
+}
+
+# 运行代际：记录里的摘要必须等于磁盘当前摘要，且记录仍指向同一个活着的 ZCode 进程。
+#   loaded  —— 运行进程由当前这份已打补丁的入口启动
+#   stale   —— 磁盘换了字节，但进程还是旧的
+#   unknown —— 没有记录、记录失效、进程不是 ZCode、或摘要算不出来
+alias_process_state() {
+  ALIAS_PROCESS="unknown"
+  local disk_sha rec_pid rec_start rec_sha
+  alias_disk_state
+  [ "$ALIAS_DISK" = "patched" ] || return 0
+  disk_sha=$(file_digest "$ENTRY")
+  [ "$disk_sha" = "none" ] && return 0
+  rec_pid=$(field pid "$REC")
+  rec_start=$(field start "$REC")
+  rec_sha=$(field alias_sha "$REC")
+  [ -n "$rec_pid" ] && [ -n "$rec_start" ] && [ -n "$rec_sha" ] || return 0
+  [ -r "/proc/$rec_pid/stat" ] || return 0
+  [ "$(proc_start "$rec_pid")" = "$rec_start" ] || return 0
+  if [ -n "${VERIFIED_PID:-}" ] && [ "$rec_pid" != "$VERIFIED_PID" ]; then return 0; fi
+  check_zcode_cmd "$rec_pid" || return 0
+  if [ "$rec_sha" = "$disk_sha" ]; then ALIAS_PROCESS="loaded"; else ALIAS_PROCESS="stale"; fi
+}
+
+# CLI 实际版本：以安装目录里的 package.json 为准；读不到就是 none，启动闸门据此拒绝。
+read_cli_version() {
+  local node have=""
+  ALIAS_CLI_VERSION="none"
+  node=$(command -v node 2>/dev/null || true)
+  [ -n "$node" ] && [ -f "$Z/package/package.json" ] || return 1
+  have=$("$node" -e 'try{const p=require(process.argv[1]);process.stdout.write(String(p.version||""))}catch(e){}' \
+    "$Z/package/package.json" 2>/dev/null || true)
+  case "$have" in
+    ""|none) return 1 ;;
+    *) ALIAS_CLI_VERSION="$have" ;;
+  esac
+  return 0
 }
 
 cmd_inspect() {
@@ -327,18 +424,9 @@ cmd_inspect() {
   # 共享存储是否真的 bind 进来：未授权时 /sdcard 不存在或不可读。
   shared_storage="absent"
   if [ -d /sdcard ] && [ -r /sdcard ]; then shared_storage="mounted"; fi
-  # Host 别名补丁状态：只读判断，不在 inspect 里改文件。
-  alias_state="unavailable"
-  if [ -f "$Z/package/runtime/server/entry-http.js" ]; then
-    if grep -q "DSHA_LOCAL_HOST_ALIAS" "$Z/package/runtime/server/entry-http.js" 2>/dev/null \
-      && grep -q "DSHA_PROJECT_SAVE_NORMALIZE" "$Z/package/runtime/server/entry-http.js" 2>/dev/null \
-      && grep -q "DSHA_REUSE_ROOT" "$Z/package/runtime/server/entry-http.js" 2>/dev/null \
-      && grep -q "DSHA_SESSION_PROJECT_BIND" "$Z/package/runtime/server/entry-http.js" 2>/dev/null; then
-      alias_state="patched"
-    else
-      alias_state="missing"
-    fi
-  fi
+  # Host 补丁：磁盘状态与运行代际是两条独立事实，必须分开报告。
+  # inspect 只读：不写文件、不打补丁、不改记录。
+  alias_process_state
   echo "ZCODE_HOME $Z"
   echo "ZCODE_NODE ${nv:-none}"
   echo "ZCODE_INSTALL $inst"
@@ -348,7 +436,11 @@ cmd_inspect() {
   echo "ZCODE_WORKSPACE_KIND $ws_kind"
   echo "ZCODE_WORKSPACE_STATE $ws_state"
   echo "ZCODE_SHARED_STORAGE $shared_storage"
-  echo "ZCODE_HOST_ALIAS $alias_state"
+  # 前三个键并存：ZCODE_HOST_ALIAS 保留给旧读取方，判定只用后面两条独立事实。
+  echo "ZCODE_HOST_ALIAS $ALIAS_DISK"
+  echo "ZCODE_HOST_ALIAS_DISK $ALIAS_DISK"
+  echo "ZCODE_HOST_ALIAS_PROCESS $ALIAS_PROCESS"
+  echo "ZCODE_HOST_ALIAS_GEN $(field gen "$ALIAS_STATE_FILE" | grep -E '^[0-9]+$' || echo 0)"
   echo "ZCODE_DEVICE_ID ${ZCODE_SERVER_ID:-none}"
   echo "ZCODE_DISK_KB ${disk:-0}"
 }
@@ -361,6 +453,11 @@ cmd_probe() {
   echo "ZCODE_PORT_OPEN $open"
   if verified_pid; then verified=1; fi
   emit_identity_diagnostics
+  # 磁盘状态永远报告；运行代际必须绑定到刚核验通过的那个进程，否则就是 unknown。
+  alias_disk_state
+  if [ "$verified" -eq 1 ]; then alias_process_state; else ALIAS_PROCESS="unknown"; fi
+  echo "ZCODE_HOST_ALIAS_DISK $ALIAS_DISK"
+  echo "ZCODE_HOST_ALIAS_PROCESS $ALIAS_PROCESS"
   if [ "$verified" -eq 1 ]; then
     pid="$VERIFIED_PID"
     echo "ZCODE_PID $pid"
@@ -436,13 +533,29 @@ cmd_start() {
   local pid
   if verified_pid; then
     pid="$VERIFIED_PID"
-    if page_ready 5; then
-      echo "ZCODE_PID $pid"
-      say "SERVER_ALREADY_RUNNING $PORT"
-      exit 0
-    fi
-    # 自己的进程还在，但页面没就绪：不重复拉起，交给上层判定 DEGRADED。
+    # P0-3：旧进程存在 + HTTP 200 不能直接算"已在运行"。必须先看清补丁代际：
+    #   磁盘 patched 且进程 loaded  → 复用（SERVER_ALREADY_RUNNING_PATCHED）
+    #   其余情况（missing / stale / unknown）→ 交回 Java 安全停止后重建（退出码 29）
+    alias_process_state
     echo "ZCODE_PID $pid"
+    echo "ZCODE_HOST_ALIAS_DISK $ALIAS_DISK"
+    echo "ZCODE_HOST_ALIAS_PROCESS $ALIAS_PROCESS"
+    if page_ready 5; then
+      if [ "$ALIAS_DISK" = "patched" ] && [ "$ALIAS_PROCESS" = "loaded" ]; then
+        say "SERVER_ALREADY_RUNNING_PATCHED $PORT"
+        exit 0
+      fi
+      [ "$ALIAS_DISK" = "missing" ] && say "HOST_ALIAS_MISSING"
+      say "SERVER_REQUIRES_RESTART $PORT alias_disk=$ALIAS_DISK alias_process=$ALIAS_PROCESS"
+      exit 29
+    fi
+    if [ "$ALIAS_PROCESS" != "loaded" ]; then
+      # 自己的进程还在但页面没起来，且补丁代际不成立：重建才是正确处置，而不是 DEGRADED。
+      [ "$ALIAS_DISK" = "missing" ] && say "HOST_ALIAS_MISSING"
+      say "SERVER_REQUIRES_RESTART $PORT alias_disk=$ALIAS_DISK alias_process=$ALIAS_PROCESS"
+      exit 29
+    fi
+    # 补丁已加载、自己的进程还在，但页面没就绪：不重复拉起，交给上层判定 DEGRADED。
     say "SERVER_EXISTING_UNHEALTHY $PORT (${PAGE_REASON:-unknown})"
     exit 23
   fi
@@ -605,9 +718,42 @@ DSHA_PATCH_JS
   node "$tmp" "$file"
   local code=$?
   rm -f "$tmp"
-  [ "$code" -eq 0 ] && return 0
-  say "HOST_ALIAS_PATCH_FAILED $code"
-  return 3
+  [ "$code" -eq 0 ] || { say "HOST_ALIAS_PATCH_FAILED $code"; return 3; }
+  # 补丁脚本说成功还不够：四项标记必须都在磁盘上，且入口文件仍能被 Node 解析。
+  if ! alias_markers_present "$file"; then
+    say "HOST_ALIAS_PATCH_VERIFY_FAILED"
+    return 3
+  fi
+  if ! node --check "$file" >/dev/null 2>&1; then
+    say "HOST_ALIAS_PATCH_SYNTAX_INVALID"
+    return 3
+  fi
+  record_alias_generation "$file" || return 3
+  say "HOST_ALIAS_PATCH_READY gen=$ALIAS_GEN version=$ALIAS_CLI_VERSION"
+  return 0
+}
+
+# 补丁代次：只有入口字节变化时才递增，重复执行不会凭空刷新代次。
+# 代次 + 摘要写进 host-alias.state，随后被 serve 抄进运行记录，形成"磁盘 ↔ 进程"的对应关系。
+record_alias_generation() {
+  local file="$1" sha prev_gen prev_sha
+  sha=$(file_digest "$file")
+  if [ "$sha" = "none" ]; then
+    say "HOST_ALIAS_PATCH_DIGEST_UNKNOWN"
+    return 3
+  fi
+  prev_gen=$(field gen "$ALIAS_STATE_FILE")
+  prev_sha=$(field sha "$ALIAS_STATE_FILE")
+  case "$prev_gen" in ''|*[!0-9]*) prev_gen=0 ;; esac
+  ALIAS_GEN="$prev_gen"
+  if [ "$sha" != "$prev_sha" ]; then ALIAS_GEN=$((prev_gen + 1)); fi
+  [ "$ALIAS_GEN" -gt 0 ] || ALIAS_GEN=1
+  {
+    echo "gen=$ALIAS_GEN"
+    echo "sha=$sha"
+    echo "version=${ALIAS_CLI_VERSION:-none}"
+  } > "$ALIAS_STATE_FILE" 2>/dev/null || { say "HOST_ALIAS_PATCH_STATE_WRITE_FAILED"; return 3; }
+  return 0
 }
 
 # 长期运行：node 必须留在前台并 exec 成容器主进程。
@@ -618,8 +764,17 @@ cmd_serve() {
   if verified_pid; then
     pid="$VERIFIED_PID"
     echo "ZCODE_PID $pid"
-    say "SERVER_ALREADY_RUNNING $PORT"
-    exit 0
+    # P0-3：serve 是最后一道闸门。补丁代际不成立就不复用旧服务，交给 Java 停掉再走新进程路径。
+    alias_process_state
+    echo "ZCODE_HOST_ALIAS_DISK $ALIAS_DISK"
+    echo "ZCODE_HOST_ALIAS_PROCESS $ALIAS_PROCESS"
+    if [ "$ALIAS_DISK" = "patched" ] && [ "$ALIAS_PROCESS" = "loaded" ]; then
+      say "SERVER_ALREADY_RUNNING_PATCHED $PORT"
+      exit 0
+    fi
+    [ "$ALIAS_DISK" = "missing" ] && say "HOST_ALIAS_MISSING"
+    say "SERVER_REQUIRES_RESTART $PORT alias_disk=$ALIAS_DISK alias_process=$ALIAS_PROCESS"
+    exit 29
   fi
   if port_open; then
     say "SERVER_PORT_OCCUPIED $PORT"
@@ -630,11 +785,19 @@ cmd_serve() {
   # cwd 保持在安装目录：进程身份（probe/stop）按 cwd + cmdline 核验，不能动。
   # 工作区改用 CLI 的显式参数：它会同时设置子进程 cwd 与 ZCODE_SERVER_WORKSPACE。
   require_workspace
+  # 起服务前确认装的到底是哪个 CLI：版本读不出来说明安装不完整，不能带着不确定上新进程。
+  if ! read_cli_version; then
+    say "CLI_VERSION_UNKNOWN"
+    exit 21
+  fi
+  say "CLI_VERSION $ALIAS_CLI_VERSION"
   # Host 身份别名必须在起服务前就位：补丁失败就明确拒绝启动，不能带着 host-offline 上线。
   # 放在工作区校验之后：目录问题是用户输入，优先报出来。
+  # ensure_host_alias_patch 内部依次完成：应用补丁 → 核验四项 → 语法检查 → 记录代次。
   ensure_host_alias_patch || { say "HOST_ALIAS_UNAVAILABLE"; exit 28; }
   mkdir -p "$Z" 2>/dev/null || true
   # exec 之前写记录：进程号不变，出生时刻不变，probe/stop 仍能按同一身份核验。
+  # 记录同时带上本次补丁摘要与代次，这是"运行进程已加载补丁"的唯一证据。
   echo "ZCODE_PID $$"
   write_record "$$" || say "RECORD_FAILED $$"
   say "SERVER_LAUNCH $PORT"

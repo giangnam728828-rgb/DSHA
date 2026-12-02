@@ -3416,12 +3416,13 @@
       "path": "tools/test-zcode-host-alias.py",
       "stage": "fast",
       "requires": [
-        "python39"
+        "python39",
+        "node24"
       ],
       "args": [],
-      "timeoutSeconds": 180,
+      "timeoutSeconds": 240,
       "environment": {},
-      "reason": "ZCode standalone Host 别名补丁：上游 3.17.1 的 route() 只认 ownerHostId（remote:server:<id>），浏览器传 local 时项目/目录/会话直接 project.host-offline；V4 createSession 又只送 workspaceId，预留任务拿不到 workspacePath/projectId。用例在合成的 3.17.1 片段上真实执行补丁脚本，断言四处替换全部命中、重复执行字节不变、源码漂移时 fail-closed 返回 3 且不改文件、目标缺失返回 2；真实执行 zcode-start.sh serve，证明补丁在 exec 启动器之前完成；并静态断言只映射服务自身身份（remote:server:），不碰 /ws/host 与认证。"
+      "reason": "ZCode standalone Host 别名补丁与运行代际：上游 3.17.1 的 route() 只认 ownerHostId（remote:server:<id>），浏览器传 local 时项目/目录/会话直接 project.host-offline；V4 createSession 又只送 workspaceId，预留任务拿不到 workspacePath/projectId。用例在合成的 3.17.1 片段上真实执行补丁脚本，断言四处替换全部命中、重复执行字节不变、源码漂移时 fail-closed 返回 3 且不改文件、目标缺失返回 2；真实执行 zcode-start.sh serve，证明先查 CLI 版本、再打补丁、核验四项、检查语法、写代际记录，最后才 exec 启动器。并以真实 ZCode 身份进程覆盖旧服务复用：入口未打补丁时 start/serve 返回 29（SERVER_REQUIRES_RESTART）而不是SERVER_ALREADY_RUNNING；磁盘已补丁但进程早于补丁时报 stale；代次匹配时才 SERVER_ALREADY_RUNNING_PATCHED；3030 被陌生进程占用时 start=24、stop=25 且绝不停止未知进程。"
     }
   ]
 }

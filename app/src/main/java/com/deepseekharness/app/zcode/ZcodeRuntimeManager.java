@@ -82,7 +82,9 @@ public final class ZcodeRuntimeManager {
       boolean appMarker,
       String appAsset,
       String processState,
-      String identitySource) {
+      String identitySource,
+      String hostAliasDisk,
+      String hostAliasProcess) {
 
     /** 身份凭证来源：Java 持有的进程句柄，还是 Guest 侧完整进程身份。 */
     public static final String JAVA_OWNED = "JAVA_OWNED";
@@ -104,7 +106,52 @@ public final class ZcodeRuntimeManager {
       if (!appError.isEmpty()) text.append(" err=").append(appError);
       text.append("] identity=").append(identitySource);
       text.append(" proc[").append(processState).append(']');
+      text.append(" alias[disk=").append(HostAlias.normalize(hostAliasDisk));
+      text.append(" process=").append(HostAlias.normalize(hostAliasProcess)).append(']');
       return text.toString();
+    }
+  }
+
+  /**
+   * Host 补丁的两条独立事实。
+   *
+   * <p>{@code disk} 只说明磁盘上的入口文件是否含四项补丁；{@code process} 说明当前运行中的
+   * Node 进程是否由<b>同一份字节</b>启动。只有两者同时成立才允许复用旧服务：磁盘 marker 存在
+   * 完全不代表已经加载补丁的旧进程也带着新代码。
+   */
+  public record HostAlias(String disk, String process) {
+
+    static final String PATCHED = "patched";
+    static final String MISSING = "missing";
+    static final String UNAVAILABLE = "unavailable";
+    static final String LOADED = "loaded";
+    static final String STALE = "stale";
+    static final String UNKNOWN = "unknown";
+
+    static HostAlias parse(String output) {
+      return new HostAlias(
+          token(output, "ZCODE_HOST_ALIAS_DISK"), token(output, "ZCODE_HOST_ALIAS_PROCESS"));
+    }
+
+    boolean diskPatched() {
+      return PATCHED.equals(disk);
+    }
+
+    boolean processLoaded() {
+      return LOADED.equals(process);
+    }
+
+    /** 唯一允许复用旧服务的条件。 */
+    boolean provenLoaded() {
+      return diskPatched() && processLoaded();
+    }
+
+    String describe() {
+      return "alias_disk=" + normalize(disk) + " alias_process=" + normalize(process);
+    }
+
+    static String normalize(String value) {
+      return value == null || value.isEmpty() ? UNKNOWN : value;
     }
   }
 
@@ -450,16 +497,10 @@ public final class ZcodeRuntimeManager {
   private void runStart(String trigger, boolean forceInstall) {
     log.event("START_BEGIN", trigger);
 
-    // P0-2：启动前先问"当前 App 是否已经持有 ZCode 进程"。
-    // 已持有且仍在服务时，重试只是复核当前实例：不再执行 Guest start 预检查、不创建第二个 Node、
-    // 也不把属于自己的 3030 误判成外部端口冲突。只有尚未持有（或强制重装）才走完整启动流程。
-    if (!forceInstall && state().isServing() && locallyOwned()) {
-      log.event("OWNED_PROCESS_RECHECK", "gen=" + owner.generation() + " " + owner.describe());
-      verifyServing("owned-recheck", false);
-      return;
-    }
-
-    transition(ZcodeRuntimeState.CHECKING_GUEST, "guest");
+    // 已经在服务的重试先不迁移状态：只有确认要重建服务时才进入 CHECKING_GUEST，
+    // 否则"自有进程 + 补丁代际成立"的复核会把 READY 打散。未在服务时仍然先进入
+    // CHECKING_GUEST，让闸门/检查失败能落到 FAILED。
+    if (!state().isServing()) transition(ZcodeRuntimeState.CHECKING_GUEST, "guest");
     String blocker = gate.blocker();
     if (blocker != null) {
       fail("GUEST_" + blocker, "gate");
@@ -499,6 +540,30 @@ public final class ZcodeRuntimeManager {
       String to = targetVersion.isEmpty() ? "unknown" : targetVersion;
       log.event("RUNTIME_OUTDATED", from + " -> " + to);
     }
+    boolean ownedServing = !forceInstall && state().isServing() && locallyOwned();
+    HostAlias alias = HostAlias.parse(inspected.output());
+    log.event("HOST_ALIAS_STATE", alias.describe());
+
+    // P0-1：先读磁盘补丁与运行代际，再决定是否复用自有进程。
+    // locallyOwned() 只证明"这个进程是 Java 拉起来的"，不证明它是在补丁写入之后启动的；
+    // 只有 patched + loaded 才允许直接复核复用，其余一律安全停止后重建。
+    if (ownedServing && alias.provenLoaded()) {
+      log.event("OWNED_PROCESS_RECHECK", "gen=" + owner.generation() + " " + owner.describe());
+      verifyServing("owned-recheck", false);
+      return;
+    }
+
+    // P0-2：自有进程仍在服务，但磁盘补丁或运行代际对不上 —— 先安全停止，再走完整启动。
+    // 停止必须发生在 READY/DEGRADED 下（STOPPING 是合法迁移），不能先跳到 CHECKING_GUEST。
+    if (ownedServing) {
+      log.event(
+          "OWNED_PROCESS_STALE",
+          alias.describe() + " gen=" + owner.generation() + " " + owner.describe());
+      if (!restartRequiredStop("owned-alias-stale")) return;
+    }
+
+    transition(ZcodeRuntimeState.CHECKING_GUEST, "guest");
+
     if (!installed || forceInstall) {
       long disk = number(token(inspected.output(), "ZCODE_DISK_KB"));
       if (disk > 0 && disk < INSTALL_DISK_KB) {
@@ -524,54 +589,92 @@ public final class ZcodeRuntimeManager {
       String mode = forceInstall ? "repair" : "install";
       log.event(
           "INSTALL_DONE", targetVersion.isEmpty() ? mode : mode + " version=" + targetVersion);
+      // 重装换掉了整个 package：必须先重新读磁盘与代际，再决定能否复用旧进程。
+      ZcodeControl.CommandResult fresh = command(control::inspect);
+      if (fresh == null || fresh.timedOut() || fresh.exitCode() != 0) {
+        fail("INSPECT_FAILED", fresh == null ? "exception-after-install" : fresh.describe());
+        return;
+      }
+      inspected = fresh;
     }
 
     transition(ZcodeRuntimeState.STARTING, "start");
-    ZcodeControl.CommandResult pre = command(control::start);
-    if (pre == null) {
-      fail("START_FAILED", "exception");
-      return;
+    ZcodeControl.CommandResult pre = null;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      pre = command(control::start);
+      if (pre == null) {
+        fail("START_FAILED", "exception");
+        return;
+      }
+      String preOutput = pre.output();
+      if (pre.timedOut()) {
+        fail("START_TIMEOUT", pre.describe());
+        return;
+      }
+      if (pre.exitCode() == 24 || preOutput.contains("SERVER_PORT_OCCUPIED")) {
+        // 端口被别的进程占着：明确失败，绝不清理端口、绝不杀未知进程。
+        fail("PORT_CONFLICT", tail(preOutput));
+        return;
+      }
+      if (pre.exitCode() == 21
+          || preOutput.contains("NO_PACKAGE")
+          || preOutput.contains("NO_ENTRY")) {
+        fail("INSTALL_DAMAGED", tail(preOutput));
+        return;
+      }
+      // 工作区缺失/不可写/被误指到安装目录：这不是安装问题，也不是端口问题，
+      // 单独报出来，避免用户按"修复安装"反复重装却始终起不来。
+      if (pre.exitCode() == 27 || preOutput.contains("WORKSPACE_UNAVAILABLE")) {
+        fail("WORKSPACE_UNAVAILABLE", tail(preOutput));
+        return;
+      }
+      if (pre.exitCode() == 28 || preOutput.contains("HOST_ALIAS_UNAVAILABLE")) {
+        fail("HOST_ALIAS_UNAVAILABLE", tail(preOutput));
+        return;
+      }
+      // P0-3：补丁未写入、或运行进程代际无法确认时，脚本明确要求重启。
+      // 旧协议只回 SERVER_ALREADY_RUNNING 的同样不能当"已在运行"：它没有补丁证据，按重启处理。
+      boolean patchedReuse = preOutput.contains("SERVER_ALREADY_RUNNING_PATCHED");
+      boolean restartRequired =
+          pre.exitCode() == 29
+              || preOutput.contains("SERVER_REQUIRES_RESTART")
+              || (preOutput.contains("SERVER_ALREADY_RUNNING") && !patchedReuse);
+      if (restartRequired && !patchedReuse) {
+        log.event("SERVER_RESTART_REQUIRED", "exit=" + pre.exitCode() + " " + tail(preOutput));
+        if (attempt == 1) {
+          // 停过一次仍然报重启：不再拉起第二个 Node，也不声称成功。
+          fail("SERVER_RESTART_UNCONFIRMED", tail(preOutput));
+          return;
+        }
+        if (!restartRequiredStop("alias-stale-external")) return;
+        transition(ZcodeRuntimeState.CHECKING_GUEST, "restart-required");
+        transition(ZcodeRuntimeState.STARTING, "start-after-restart");
+        continue;
+      }
+      if (pre.exitCode() == 23 || preOutput.contains("SERVER_EXISTING_UNHEALTHY")) {
+        // 已确认是自己的进程、补丁已加载，只是页面没起来：不重复拉起，交给健康检查判定。
+        transition(ZcodeRuntimeState.VERIFYING, "verify-existing");
+        verifyServing(preOutput, false);
+        return;
+      }
+      if (patchedReuse) {
+        ownsService = false;
+        transition(ZcodeRuntimeState.VERIFYING, "verify-reuse");
+        verifyServing(preOutput, false);
+        return;
+      }
+      if (pre.exitCode() != 0) {
+        fail("START_FAILED", pre.describe() + " " + tail(preOutput));
+        return;
+      }
+      if (!preOutput.contains("SERVER_IDLE")) {
+        fail("START_UNEXPECTED", tail(preOutput));
+        return;
+      }
+      break;
     }
-    String preOutput = pre.output();
-    if (pre.timedOut()) {
-      fail("START_TIMEOUT", pre.describe());
-      return;
-    }
-    if (pre.exitCode() == 24 || preOutput.contains("SERVER_PORT_OCCUPIED")) {
-      // 端口被别的进程占着：明确失败，绝不清理端口、绝不杀未知进程。
-      fail("PORT_CONFLICT", tail(preOutput));
-      return;
-    }
-    if (pre.exitCode() == 21
-        || preOutput.contains("NO_PACKAGE")
-        || preOutput.contains("NO_ENTRY")) {
-      fail("INSTALL_DAMAGED", tail(preOutput));
-      return;
-    }
-    // 工作区缺失/不可写/被误指到安装目录：这不是安装问题，也不是端口问题，
-    // 单独报出来，避免用户按"修复安装"反复重装却始终起不来。
-    if (pre.exitCode() == 27 || preOutput.contains("WORKSPACE_UNAVAILABLE")) {
-      fail("WORKSPACE_UNAVAILABLE", tail(preOutput));
-      return;
-    }
-    if (pre.exitCode() == 23 || preOutput.contains("SERVER_EXISTING_UNHEALTHY")) {
-      // 已确认是自己的进程，只是页面没起来：不重复拉起，交给健康检查判定。
-      transition(ZcodeRuntimeState.VERIFYING, "verify-existing");
-      verifyServing(preOutput, false);
-      return;
-    }
-    if (pre.exitCode() != 0) {
-      fail("START_FAILED", pre.describe() + " " + tail(preOutput));
-      return;
-    }
-    if (preOutput.contains("SERVER_ALREADY_RUNNING")) {
-      ownsService = false;
-      transition(ZcodeRuntimeState.VERIFYING, "verify-reuse");
-      verifyServing(preOutput, false);
-      return;
-    }
-    if (!preOutput.contains("SERVER_IDLE")) {
-      fail("START_UNEXPECTED", tail(preOutput));
+    if (pre == null || !pre.output().contains("SERVER_IDLE")) {
+      fail("START_FAILED", "no-server-idle");
       return;
     }
 
@@ -596,7 +699,7 @@ public final class ZcodeRuntimeManager {
               + (output.isEmpty() ? "" : " out=" + output));
       return;
     }
-    verifyServing(preOutput, ready == Ready.TIMED_OUT);
+    verifyServing(pre == null ? "" : pre.output(), ready == Ready.TIMED_OUT);
   }
 
   /** 由 {@link ZcodeProcessOwner} 拉起前台 Node；失败时已经写好明确原因码。 */
@@ -662,6 +765,8 @@ public final class ZcodeRuntimeManager {
     String probeOutput = probed == null ? "" : probed.output();
     GuestFacts guest = GuestFacts.parse(probeOutput);
     ZcodeProcessIdentity current = ZcodeProcessIdentity.parse(probeOutput);
+    // P0-4：磁盘补丁与运行进程代际来自 probe 的两条独立事实，任何一条不成立都不能给 READY。
+    HostAlias alias = HostAlias.parse(probeOutput);
 
     // P0-1：两种服务所有权状态，凭证来源不同，绝不共用同一个身份判断条件。
     //  OWNED_PROCESS   —— 本 App 通过 ProcessOwner 启动并持有：以 Java 的确切进程句柄为身份凭证，
@@ -690,7 +795,9 @@ public final class ZcodeRuntimeManager {
             app.marker(),
             app.asset(),
             processState(owned),
-            identitySource);
+            identitySource,
+            alias.disk(),
+            alias.process());
     synchronized (lock) {
       diagnostics = snapshot;
       // 身份快照只记录 Guest 侧核验通过的进程；自有进程即使 pid=0，identity 也为 null，
@@ -698,9 +805,10 @@ public final class ZcodeRuntimeManager {
       identity = guestIdentityOk ? current : null;
     }
     boolean processOk = !ownsService || owner.alive();
+    boolean aliasOk = alias.provenLoaded();
 
-    // READY：自有进程和 Guest 完整身份都是合法凭证，但双侧健康检查一律不能省。
-    if (identityOk && guest.portOpen() && guest.pageOk() && app.healthy() && processOk) {
+    // READY：自有进程和 Guest 完整身份都是合法凭证，但双侧健康检查与补丁代际一律不能省。
+    if (aliasOk && identityOk && guest.portOpen() && guest.pageOk() && app.healthy() && processOk) {
       synchronized (lock) {
         recoveryAttempts = 0;
         nextRecoveryAtMs = 0;
@@ -715,7 +823,9 @@ public final class ZcodeRuntimeManager {
               + " "
               + (owned
                   ? owner.describe()
-                  : (current == null ? "no-guest-identity" : current.describe())));
+                  : (current == null ? "no-guest-identity" : current.describe()))
+              + " "
+              + alias.describe());
       return;
     }
     if (guestIdentityOk && guest.pageOk() && app.healthy() && !processOk) {
@@ -723,6 +833,11 @@ public final class ZcodeRuntimeManager {
       return;
     }
     String budget = timedOut ? " timeout=" + readyTimeoutMs + "ms" : "";
+    // 页面与身份都成立、唯独补丁代际证明不了：这不是"轻微不健康"，而是明确不能算就绪。
+    if (identityOk && guest.pageOk() && app.healthy() && processOk && !aliasOk) {
+      fail("HOST_ALIAS_NOT_LOADED", alias.describe() + budget + " " + snapshot.describe());
+      return;
+    }
     // "有响应证据"用 Guest 侧事实判断，不受 owned 凭证影响：自有进程身份有效不等于页面健康。
     // 否则任何失败都会被 owned 折叠成 DEGRADED，丢失 HEALTH_TIMEOUT / HEALTH_FAILED 的区分。
     if (guestIdentityOk || guest.portOpen() || app.marker() || app.status() > 0) {
@@ -779,7 +894,25 @@ public final class ZcodeRuntimeManager {
   static final long OWNED_STOP_TIMEOUT_MS = 5_000L;
 
   /**
-   * 停止服务并复核，但不改变对外状态。
+   * P0-2：补丁代际不成立时，安全停止旧服务再回到可重新启动的状态。
+   *
+   * <p>复用既有 {@link #stopService()}：自有进程只对 Java 持有的确切句柄做有界停止，外部进程必须
+   * 通过 Guest 侧 PID + 出生时刻 + 工作目录 + 命令行的完整核验。这里不新增任何按端口、按进程名
+   * 或按名字批量结束进程的强杀逻辑；停止无法确认时直接终止本轮启动，绝不接着拉起第二个 Node。
+   */
+  private boolean restartRequiredStop(String reason) {
+    transition(ZcodeRuntimeState.STOPPING, reason);
+    StopReport stopped = stopService();
+    if (!stopped.confirmed()) {
+      fail("RESTART_STOP_UNCONFIRMED", stopped.outcome() + " " + stopped.detail());
+      return false;
+    }
+    log.event("RESTART_STOP_CONFIRMED", reason + " " + stopped.outcome() + " " + stopped.detail());
+    transition(ZcodeRuntimeState.STOPPED, reason);
+    return true;
+  }
+
+  /** 停止服务并复核，但不改变对外状态。
    *
    * <p>"脚本说停了"不算数：还要端口关闭、页面不可达。停止未确认时调用方不得继续替换安装目录。
    * 按所有权分两条互斥路径：
@@ -924,20 +1057,44 @@ public final class ZcodeRuntimeManager {
 
   private void runRefresh() {
     ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
-    if (health.healthy()) {
+    // 页面健康不等于补丁代际成立：磁盘换过字节而进程还是旧的时，refresh 不能把状态拉回 READY。
+    HostAlias alias = aliasFacts();
+    if (health.healthy() && alias.provenLoaded()) {
       if (state != ZcodeRuntimeState.READY) transition(ZcodeRuntimeState.READY, "refresh");
       return;
     }
-    if (state.canTransitionTo(ZcodeRuntimeState.DEGRADED)) {
-      transition(ZcodeRuntimeState.DEGRADED, "refresh " + health.summary());
+    if (health.healthy()) {
+      log.event("REFRESH_HOST_ALIAS_NOT_LOADED", alias.describe());
     }
-    log.event("REFRESH_UNHEALTHY", health.summary());
+    if (state.canTransitionTo(ZcodeRuntimeState.DEGRADED)) {
+      transition(
+          ZcodeRuntimeState.DEGRADED,
+          health.healthy()
+              ? "refresh HOST_ALIAS_NOT_LOADED " + alias.describe()
+              : "refresh " + health.summary());
+    }
+    log.event("REFRESH_UNHEALTHY", health.summary() + " " + alias.describe());
+  }
+
+  /** 只读读取当前补丁代际；probe 失败时按 unknown 处理，绝不猜成已加载。 */
+  private HostAlias aliasFacts() {
+    ZcodeControl.CommandResult probed = command(control::probe);
+    return HostAlias.parse(probed == null ? "" : probed.output());
   }
 
   private void runRecover(String reason) {
     if (userStopped) return;
     ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
     if (health.healthy() && (!ownsService || owner.alive())) {
+      HostAlias alias = aliasFacts();
+      if (!alias.provenLoaded()) {
+        // 只有页面层可用、补丁代际证明不了：保留服务但绝不宣称 READY，保存证据等下次启动重建。
+        if (state.canTransitionTo(ZcodeRuntimeState.DEGRADED)) {
+          transition(ZcodeRuntimeState.DEGRADED, "HOST_ALIAS_NOT_LOADED " + alias.describe());
+        }
+        log.event("RECOVER_ALIAS_NOT_LOADED", safe(reason) + " " + alias.describe());
+        return;
+      }
       // 只有页面层坏了：保留 Runtime，交给 Activity 重新加载页面。
       if (state != ZcodeRuntimeState.READY) transition(ZcodeRuntimeState.READY, "recover-page");
       log.event("RECOVER_PAGE_ONLY", safe(reason));
