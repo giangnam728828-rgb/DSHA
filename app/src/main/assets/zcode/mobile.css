@@ -375,9 +375,202 @@ html.dsha-zc-phone [data-testid^="v4-copy"] {
   min-height: 32px !important;
 }
 
+/*
+ * ---------------------------------------------------------------------------
+ * 设置页（手机）：导航收进抽屉，正文吃满屏幕宽度。
+ *
+ * 结构来自页面自己（SettingsPage.tsx）：
+ *   [data-testid=settings-page]            单行两列 grid（68px 图标侧栏 / lg 268px）
+ *     ├ aside                              → 抽屉
+ *     └ section[data-settings-content-frame]
+ *           └ [data-settings-panel-frame]
+ *                 └ main                     → 独立纵向滚动
+ *
+ * 只重排布局：分区按钮、可用性判断、设置读写全部沿用页面原有实现。
+ * ---------------------------------------------------------------------------
+ */
+html.dsha-zc-phone.dsha-zc-settings #dsha-zc-topbar {
+  display: flex;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-testid="settings-page"] {
+  /* 单列：侧栏脱流后不能再保留 68px 空列。 */
+  grid-template-columns: minmax(0, 1fr) !important;
+  grid-template-rows: minmax(0, 1fr) !important;
+  height: 100dvh !important;
+  min-height: 0 !important;
+  /* 给自绘顶栏让位；必须和 h-dvh 一起算，否则正文会被顶出底部。 */
+  padding-top: var(--dsha-zc-topbar-h) !important;
+  box-sizing: border-box !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav] {
+  position: fixed !important;
+  top: var(--dsha-zc-topbar-h) !important;
+  left: 0 !important;
+  bottom: 0 !important;
+  width: min(84vw, 320px) !important;
+  max-width: none !important;
+  height: auto !important;
+  z-index: 45 !important;
+  display: block !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  transform: translateX(-104%) !important;
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+  background: var(--color-background-win-alt, #161616) !important;
+  border-right: 1px solid var(--color-border, rgba(255, 255, 255, 0.08)) !important;
+  box-shadow: 18px 0 48px rgba(0, 0, 0, 0.5) !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings-drawer-open [data-dsha-zc-settings-nav] {
+  transform: translateX(0) !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav] > div {
+  height: 100% !important;
+}
+
+/* 桌面窗口的 48px 拖拽留白在手机上只是空白，收起后返回按钮直接可用。 */
+html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav-head] {
+  display: none !important;
+}
+
+/* 抽屉内导航按钮：恢复成"图标 + 文字"的整行，触摸高度 44dp。 */
+html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav] [data-settings-section-nav] {
+  width: 100% !important;
+  height: 44px !important;
+  min-height: 44px !important;
+  margin: 0 !important;
+  padding: 0 12px !important;
+  justify-content: flex-start !important;
+  border-radius: 12px !important;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* max-lg:sr-only 把文字压成 1px；抽屉里必须还原，否则只剩一排图标。 */
+html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav] [data-settings-section-nav] span[class*="flex-1"] {
+  position: static !important;
+  width: auto !important;
+  height: auto !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: visible !important;
+  clip: auto !important;
+  clip-path: none !important;
+  white-space: normal !important;
+  flex: 1 1 auto !important;
+}
+
+/* 分组标题（基础设置 / Agent 能力 / 数据与统计）在抽屉里恢复可见。 */
+html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav] [id^="settings-sidebar-group-"] {
+  position: static !important;
+  width: auto !important;
+  height: auto !important;
+  margin: 0 !important;
+  padding: 0 12px 6px !important;
+  overflow: visible !important;
+  clip: auto !important;
+  clip-path: none !important;
+  white-space: normal !important;
+  border: 0 !important;
+  font-size: 11px !important;
+  letter-spacing: 0.04em;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav] nav {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+/* 抽屉遮罩：与会话抽屉共用同一个元素，避免第二套遮罩层。 */
+html.dsha-zc-settings-drawer-open #dsha-zc-scrim {
+  display: block;
+}
+
+html.dsha-zc-settings-drawer-open body {
+  overflow: hidden !important;
+}
+
+/* 内容区：去掉桌面 inset 和圆角边框，正文直接贴屏宽。 */
+html.dsha-zc-phone.dsha-zc-settings [data-settings-content-frame] {
+  min-width: 0 !important;
+  padding: 0 !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-settings-top-inset] {
+  display: none !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] {
+  border: 0 !important;
+  border-radius: 0 !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] main {
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+/* 正文容器：保留页面自己的 max-w-4xl / px-4，只在窄屏收紧左右留白。 */
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] main > div {
+  max-width: 100% !important;
+  padding-left: 14px !important;
+  padding-right: 14px !important;
+  padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px)) !important;
+}
+
+/*
+ * 表单与内容：手机窄屏下两列/多列字段堆叠，长值换行，代码块与表格内部横向滚动。
+ * 这些规则只看布局类与元素类型，不依赖 ZCode 的哈希类名。
+ */
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] [class*="grid-cols-2"],
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] [class*="grid-cols-3"],
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] [class*="grid-cols-4"],
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] [class*="grid-cols-5"] {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] input:not([type="checkbox"]):not([type="radio"]),
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] textarea,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] select {
+  /* 16px 是 Android WebView 不触发输入缩放的下限。 */
+  font-size: 16px !important;
+  max-width: 100% !important;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] p,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] li,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] h1,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] h2,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] h3,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] label,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] dd,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] dt {
+  overflow-wrap: anywhere;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] pre,
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] code {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+html.dsha-zc-phone.dsha-zc-settings [data-settings-panel-frame] table {
+  max-width: 100% !important;
+}
+
 @media (max-height: 520px) and (orientation: landscape) {
   html.dsha-zc-phone {
     --dsha-zc-topbar-h: 44px;
+  }
+
+  html.dsha-zc-phone.dsha-zc-settings [data-dsha-zc-settings-nav] {
+    width: min(64vw, 300px) !important;
   }
 
   html.dsha-zc-phone [data-testid="v4-composer-input"] {

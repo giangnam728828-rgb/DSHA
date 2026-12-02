@@ -24,7 +24,10 @@
   var labels = {
     menu: zh ? '会话列表' : 'Sessions',
     model: zh ? '选择模型' : 'Choose model',
-    workspace: zh ? '工作台' : 'Workspace'
+    workspace: zh ? '工作台' : 'Workspace',
+    settings: zh ? '设置' : 'Settings',
+    settingsNav: zh ? '设置导航' : 'Settings sections',
+    settingsFallback: zh ? '设置' : 'Settings'
   };
 
   function phone() {
@@ -53,7 +56,10 @@
     if (!html) return isPhone;
     html.classList.toggle('dsha-zc-phone', isPhone);
     html.classList.toggle('dsha-zc-wide', !isPhone);
-    if (!isPhone) html.classList.remove('dsha-zc-drawer-open');
+    if (!isPhone) {
+      html.classList.remove('dsha-zc-drawer-open');
+      html.classList.remove('dsha-zc-settings-drawer-open');
+    }
     return isPhone;
   }
 
@@ -101,7 +107,11 @@
     if (!html) return;
     html.style.setProperty('--dsha-zc-native-ime', nativeIme + 'px');
     html.classList.toggle('dsha-zc-ime-open', nativeIme > 0);
-    if (nativeIme > 0) closeDrawer();
+    if (nativeIme > 0) {
+      // 键盘弹出时抽屉必须收起：设置抽屉里的输入框获得焦点后正文要能看全。
+      closeSettingsDrawer();
+      closeDrawer();
+    }
     syncImeFallback();
   }
 
@@ -234,6 +244,32 @@
     if (empty && empty.parentElement && empty.parentElement.parentElement) {
       empty.parentElement.parentElement.setAttribute('data-dsha-zc-empty', '');
     }
+
+    /*
+     * 设置页：只给现有容器打标，不复制按钮、不动 React 状态。
+     * 侧栏仍是页面自己的导航（唯一真实入口），手机上由 CSS 变成抽屉。
+     */
+    var settingsPage = $('[data-testid="settings-page"]');
+    if (settingsPage) {
+      var kids = settingsPage.children;
+      for (var k = 0; k < kids.length; k += 1) {
+        var kid = kids[k];
+        if (!kid || String(kid.tagName).toUpperCase() !== 'ASIDE') continue;
+        if (!kid.hasAttribute('data-dsha-zc-settings-nav')) {
+          kid.setAttribute('data-dsha-zc-settings-nav', '');
+        }
+        var inner = kid.firstElementChild;
+        var rows = inner ? inner.children : null;
+        for (var r = 0; rows && r < rows.length; r += 1) {
+          var row = rows[r];
+          // 桌面窗口的 48px 拖拽留白在手机上只是空白；打标后由 CSS 收起。
+          if (r === 0 && String(row.className || '').indexOf('h-12') >= 0) {
+            row.setAttribute('data-dsha-zc-settings-nav-head', '');
+          }
+        }
+        break;
+      }
+    }
   }
 
   function svg(path, size) {
@@ -285,12 +321,48 @@
     });
   }
 
+  var chromeMode = '';
+
   function toggleDrawer() {
+    // 设置页与会话页共用同一个顶栏按钮，但抽屉内容完全不同：
+    // 设置页的抽屉是页面自己的设置导航，保留原有分区按钮与可用性判断。
+    if (chromeMode === 'settings') {
+      toggleSettingsDrawer();
+      return;
+    }
     if (document.documentElement.classList.contains('dsha-zc-drawer-open')) {
       closeDrawer();
     } else {
       openDrawer();
     }
+  }
+
+  function settingsDrawerOpen() {
+    return document.documentElement.classList.contains(
+      'dsha-zc-settings-drawer-open'
+    );
+  }
+
+  function toggleSettingsDrawer() {
+    if (settingsDrawerOpen()) closeSettingsDrawer();
+    else openSettingsDrawer();
+  }
+
+  function openSettingsDrawer() {
+    document.documentElement.classList.add('dsha-zc-settings-drawer-open');
+    var button = document.getElementById('dsha-zc-menu');
+    if (button) button.setAttribute('aria-expanded', 'true');
+    // 复用同一个 drawer 事件：原生返回键据此优先关闭抽屉，而不是退出页面。
+    post({ type: 'drawer', open: true });
+  }
+
+  function closeSettingsDrawer() {
+    if (!settingsDrawerOpen()) return false;
+    document.documentElement.classList.remove('dsha-zc-settings-drawer-open');
+    var button = document.getElementById('dsha-zc-menu');
+    if (button) button.setAttribute('aria-expanded', 'false');
+    post({ type: 'drawer', open: false });
+    return true;
   }
 
   function openDrawer() {
@@ -332,6 +404,21 @@
     return labels.workspace;
   }
 
+  /** 当前设置分区名：取页面自己 data-active-section 对应的导航按钮文本，不另存状态。 */
+  function settingsSectionLabel() {
+    var page = $('[data-testid="settings-page"]');
+    var active = page ? page.getAttribute('data-active-section') : '';
+    if (!active) return '';
+    var buttons = document.querySelectorAll('[data-settings-section-nav]');
+    for (var i = 0; i < buttons.length; i += 1) {
+      if (buttons[i].getAttribute('data-settings-section-nav') === active) {
+        var text = textOf(buttons[i]);
+        if (text) return text;
+      }
+    }
+    return '';
+  }
+
   function syncText(node, value) {
     if (!node) return;
     if (node.textContent !== value) node.textContent = value;
@@ -357,11 +444,17 @@
     }
     window.__dshaZcodeAdapterOk = true;
 
+    var settingsMode = isPhone && state.settings;
     var chrome = isPhone && state.shell && !state.settings;
     document.documentElement.classList.toggle('dsha-zc-chat', chrome);
-    if (!chrome) closeDrawer();
+    document.documentElement.classList.toggle('dsha-zc-settings', settingsMode);
+    chromeMode = settingsMode ? 'settings' : chrome ? 'chat' : '';
+    if (!chrome && !settingsMode) closeDrawer();
+    // 离开设置页时收起设置抽屉，避免回到聊天页残留遮罩或误吞返回键。
+    if (!settingsMode) closeSettingsDrawer();
 
     if (chrome) {
+      syncText(document.getElementById('dsha-zc-brand'), 'ZCode');
       syncText(document.getElementById('dsha-zc-session'), pageTitle());
       var trigger = $('[data-testid="chat-model-select-trigger"]');
       var modelButton = document.getElementById('dsha-zc-model');
@@ -373,6 +466,22 @@
           modelName || labels.model
         );
       }
+      var chatMenu = document.getElementById('dsha-zc-menu');
+      if (chatMenu) chatMenu.setAttribute('aria-label', labels.menu);
+    }
+
+    if (settingsMode) {
+      // 设置页顶栏：左侧菜单开设置导航抽屉，中间显示「设置 · 当前分区」。
+      // 分区名来自页面 data-active-section，切换分区后自动更新。
+      syncText(document.getElementById('dsha-zc-brand'), labels.settings);
+      syncText(
+        document.getElementById('dsha-zc-session'),
+        settingsSectionLabel() || labels.settingsFallback
+      );
+      var settingsModel = document.getElementById('dsha-zc-model');
+      if (settingsModel) settingsModel.style.display = 'none';
+      var settingsMenu = document.getElementById('dsha-zc-menu');
+      if (settingsMenu) settingsMenu.setAttribute('aria-label', labels.settingsNav);
     }
 
     if (window.__dshaZcodeAuthWatch && state.composer) {
@@ -470,6 +579,27 @@
       true
     );
 
+    document.addEventListener(
+      'click',
+      function (event) {
+        if (!settingsDrawerOpen()) return;
+        var node = event.target;
+        if (!node || !node.closest) return;
+        // 顶栏是抽屉开关本身，不能算"点在外面"。
+        if (node.closest('#dsha-zc-topbar')) return;
+        var nav = document.querySelector('[data-dsha-zc-settings-nav]');
+        if (nav && nav.contains(node)) {
+          // 分区按钮是页面自己的导航；提交后收起抽屉，让正文立即全宽可见。
+          if (node.closest('[data-settings-section-nav]')) {
+            window.setTimeout(closeSettingsDrawer, 0);
+          }
+          return;
+        }
+        closeSettingsDrawer();
+      },
+      true
+    );
+
     document.addEventListener('click', blobDownload, true);
 
     if (window.visualViewport) {
@@ -497,6 +627,8 @@
 
   window.__dshaZcodeRefresh = refresh;
   window.__dshaZcodeCloseDrawer = function () {
+    // 原生返回键先问这里：设置抽屉优先关闭，其次会话抽屉，都没有才交回页面。
+    if (closeSettingsDrawer()) return true;
     if (document.documentElement.classList.contains('dsha-zc-drawer-open')) {
       closeDrawer();
       return true;
@@ -504,6 +636,7 @@
     return false;
   };
   window.__dshaZcodeOpenDrawer = openDrawer;
+  window.__dshaZcodeToggleSettingsNav = toggleSettingsDrawer;
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', boot, { once: true });
