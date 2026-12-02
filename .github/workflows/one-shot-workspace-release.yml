@@ -1,0 +1,137 @@
+name: One-shot signed release (ZCode workspace fix)
+
+# 一次性工作流：给「工作区隔离 + 页面诊断」这一版打正式签名包，并在 CI 内直接发布
+# Release（大文件上传留在 GitHub 内网完成，避免本地代理上传 316MB 反复 502）。跑完即删。
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  inputs:
+    uses: ./.github/workflows/_node-inputs.yml
+    with:
+      rebuild_runtime: true
+      artifact: one-shot-inputs-v5
+  sign:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASSET_SHA: ${{ needs.inputs.outputs.sha256 }}
+      ASSET_FORMAT: ${{ needs.inputs.outputs.format }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - uses: ./.github/actions/android-sdk
+        with:
+          ndk: 'true'
+      - uses: ./.github/actions/restore-handoff
+        with:
+          artifact: ${{ needs.inputs.outputs.artifact }}
+      - name: Restore signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.DSHA_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.DSHA_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.DSHA_KEY_PASSWORD }}
+        run: |
+          set -eu
+          test -n "${KEYSTORE_B64:-}" || { echo 'missing DSHA_KEYSTORE_B64'; exit 1; }
+          test -n "${STORE_PASSWORD:-}" || { echo 'missing DSHA_KEYSTORE_PASSWORD'; exit 1; }
+          mkdir -p out
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/zcode-release.jks"
+          echo "DSHA_KEYSTORE=$RUNNER_TEMP/zcode-release.jks" >> "$GITHUB_ENV"
+          echo "DSHA_KEYSTORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_PASSWORD=${KEY_PASSWORD:-$STORE_PASSWORD}" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_ALIAS=zcode" >> "$GITHUB_ENV"
+      - name: Build and sign upstream release
+        run: |
+          set -eu
+          chmod +x gradlew
+          ./gradlew :app:assembleStandardRelease -Pdsha.identity=upstream \
+            --no-daemon --max-workers=2
+      - name: Verify signed APK
+        run: |
+          set -eu
+          buildtools=$(python3 tools/ci-toolchain.py --field buildTools)
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          apksigner="$sdk_root/build-tools/$buildtools/apksigner"
+          aapt2="$sdk_root/build-tools/$buildtools/aapt2"
+          shopt -s nullglob
+          candidates=(app/build/outputs/apk/standard/release/*.apk)
+          test "${#candidates[@]}" -ge 1
+          apk=$(ls -S "${candidates[@]}" | head -1)
+          cp "$apk" "out/DSHA-ZCode-WorkspaceFix-signed.apk"
+          "$aapt2" dump badging out/DSHA-ZCode-WorkspaceFix-signed.apk > out/badging.txt
+          "$apksigner" verify --verbose --print-certs out/DSHA-ZCode-WorkspaceFix-signed.apk > out/signature.txt
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" out/badging.txt)
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' out/signature.txt | head -1)
+          echo "package=$package"
+          echo "cert=$cert"
+          test "$package" = "io.github.giangnam728828.dshazc"
+          test "$cert" = "320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a"
+          sha256sum out/DSHA-ZCode-WorkspaceFix-signed.apk | tee out/SHA256SUMS
+          echo "APK_SHA=$(cut -d' ' -f1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+        id: verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DSHA-ZCode-WorkspaceFix-signed
+          path: |
+            out/DSHA-ZCode-WorkspaceFix-signed.apk
+            out/badging.txt
+            out/signature.txt
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download signed APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          mkdir -p out
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DSHA-ZCode-WorkspaceFix-signed --dir out
+          ls -la out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          {
+            echo 'ZCode 工作区隔离 + 页面诊断。可覆盖安装的正式签名包。'
+            echo ''
+            echo '## 这一版改了什么'
+            echo 'ZCode 服务端一直在拿 CLI 安装目录当用户工作区：启动脚本先 cd 到安装目录再 exec，又没传 --workspace，CLI 于是回退到 process.cwd()。'
+            echo ''
+            echo '- 启动脚本显式传 --workspace，默认指向 /root/Documents（与 DSHA 文件管理器和 DSH 文档目录同一个 Guest 路径）。'
+            echo '- 工作区必须是绝对路径、不能是安装目录、必须存在且可写；不满足时退出码 27 + WORKSPACE_UNAVAILABLE 明确报错，不再笼统 START_FAILED。'
+            echo '- inspect 增加 ZCODE_WORKSPACE / ZCODE_WORKSPACE_STATE，可在诊断里核对实际工作区。'
+            echo '- 页面 Console 接入运行日志：注入脚本把 console 参数序列化后输出，只收 [dsha-zc] 前缀与 ERROR 级别，每秒 20 条上限，走既有脱敏。'
+            echo ''
+            echo '## 包信息'
+            echo '- 包名 io.github.giangnam728828.dshazc，versionCode 357'
+            echo '- 证书 SHA-256 320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a（与 v13 一致）'
+            echo '- 签名 v3，用 zcode-release.jks（alias zcode）'
+            echo '- 同包名同签名同 versionCode → 直接覆盖安装，不丢登录态和聊天数据'
+            echo ''
+            echo '## 本版不包含'
+            echo '草稿会话创建失败的业务修复仍在上游 ZCode 前端（useDraftSessionPrewarm 把四种收口压成同一句文案），需要发布新的社区 CLI 包才能落地。'
+            echo '这一版保证：工作区不再错位；下次失败时设备日志里能看到真实下层原因。'
+            echo ''
+            echo '## 验收'
+            echo '真机请核对：进入 ZCode 后 /api/server-info 的 workspaces[0].path 应为 /root/Documents；发送失败时 files/zcode/runtime.log 里应出现 WEB_CONSOLE 诊断行。'
+          } > notes.md
+          gh release create dsha-zcode-workspace-fix \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZCode 工作区隔离 + 页面诊断 · 可覆盖正式签名包" \
+            --notes-file notes.md \
+            out/DSHA-ZCode-WorkspaceFix-signed.apk
