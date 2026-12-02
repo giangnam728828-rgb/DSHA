@@ -581,6 +581,15 @@ public final class ZcodeRuntimeManager {
     if (ready == Ready.PROCESS_GONE) {
       ZcodeProcessOwner.Exit exit = owner.lastExit();
       String output = owner.tail();
+      // Host 别名补丁不可用（脚本 exit 28）不是安装损坏，也不是端口问题：单独报出来，
+      // 避免用户按"修复安装"反复重装却始终起不来。
+      if ((exit != null && exit.code() == 28) || output.contains("HOST_ALIAS_UNAVAILABLE")) {
+        fail(
+            "HOST_ALIAS_UNAVAILABLE",
+            (exit == null ? "gen=" + owner.generation() : exit.describe())
+                + (output.isEmpty() ? "" : " out=" + output));
+        return;
+      }
       fail(
           "PROCESS_EXITED",
           (exit == null ? "gen=" + owner.generation() : exit.describe())

@@ -327,6 +327,18 @@ cmd_inspect() {
   # 共享存储是否真的 bind 进来：未授权时 /sdcard 不存在或不可读。
   shared_storage="absent"
   if [ -d /sdcard ] && [ -r /sdcard ]; then shared_storage="mounted"; fi
+  # Host 别名补丁状态：只读判断，不在 inspect 里改文件。
+  alias_state="unavailable"
+  if [ -f "$Z/package/runtime/server/entry-http.js" ]; then
+    if grep -q "DSHA_LOCAL_HOST_ALIAS" "$Z/package/runtime/server/entry-http.js" 2>/dev/null \
+      && grep -q "DSHA_PROJECT_SAVE_NORMALIZE" "$Z/package/runtime/server/entry-http.js" 2>/dev/null \
+      && grep -q "DSHA_REUSE_ROOT" "$Z/package/runtime/server/entry-http.js" 2>/dev/null \
+      && grep -q "DSHA_SESSION_PROJECT_BIND" "$Z/package/runtime/server/entry-http.js" 2>/dev/null; then
+      alias_state="patched"
+    else
+      alias_state="missing"
+    fi
+  fi
   echo "ZCODE_HOME $Z"
   echo "ZCODE_NODE ${nv:-none}"
   echo "ZCODE_INSTALL $inst"
@@ -336,6 +348,7 @@ cmd_inspect() {
   echo "ZCODE_WORKSPACE_KIND $ws_kind"
   echo "ZCODE_WORKSPACE_STATE $ws_state"
   echo "ZCODE_SHARED_STORAGE $shared_storage"
+  echo "ZCODE_HOST_ALIAS $alias_state"
   echo "ZCODE_DEVICE_ID ${ZCODE_SERVER_ID:-none}"
   echo "ZCODE_DISK_KB ${disk:-0}"
 }
@@ -446,6 +459,157 @@ cmd_start() {
   say "SERVER_WORKSPACE $WS"
 }
 
+# 上游 3.17.1 的 standalone server 把浏览器传来的 hostId="local" 当成"另一台设备"：
+# route() 只认 ownerHostId（恒为 remote:server:<id>），于是项目/目录/会话一路
+# project.host-offline；同时 V4 createSession 只送 workspaceId，而服务端预留任务要
+# workspacePath 与 projectId。这里在运行时入口上做定点补丁：
+#   * local 只映射到当前服务自己的 ownerHostId，其他 hostId 仍走原路由（远程依旧 offline）；
+#   * 写库前把 local 归一化成 ownerHostId，绝不把别名当归属；
+#   * 只放开"服务自身身份"复用已有根目录，其他远程身份不变；
+#   * createSession 按 workspaceId 解析真实路径并绑定所属项目，找不到项目仍按上游拒绝。
+# 补丁按确切字节匹配，4 处任一不匹配就失败（fail-closed），不会带着旧行为启动。
+ensure_host_alias_patch() {
+  local file="runtime/server/entry-http.js"
+  [ -f "$file" ] || { say "HOST_ALIAS_PATCH_NO_TARGET"; return 2; }
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/.dsha-host-alias.XXXXXX.cjs" 2>/dev/null || true)"
+  [ -n "$tmp" ] || { say "HOST_ALIAS_PATCH_NO_TMP"; return 2; }
+  cat > "$tmp" <<'DSHA_PATCH_JS'
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+
+const target = process.argv[2];
+if (!target || !fs.existsSync(target)) {
+  console.error('HOST_ALIAS_PATCH_NO_TARGET');
+  process.exit(2);
+}
+
+const EDITS = [
+  {
+    id: 'ROUTE',
+    marker: 'DSHA_LOCAL_HOST_ALIAS',
+    old: `  const route = async (hostId) => {
+    if (!hostId || hostId === (options2.ownerHostId ?? "local")) return null;
+    if (!options2.resolveHost) throw new Error("project.host-offline");
+    return options2.resolveHost(hostId);
+  };`,
+    next: `  const route = async (hostId) => {
+    if (!hostId || hostId === (options2.ownerHostId ?? "local")) return null;
+    // DSHA_LOCAL_HOST_ALIAS: in a standalone server the browser's "local" is this server.
+    if (hostId === "local" && typeof options2.ownerHostId === "string" && options2.ownerHostId.startsWith("remote:server:")) {
+      console.warn("[ZCODE_HOST_ALIAS_RESOLVE] " + JSON.stringify({ requestHostId: "local", ownerHostId: options2.ownerHostId, standaloneWebMode: true, resolveHostAvailable: typeof options2.resolveHost === "function", normalizedHostId: options2.ownerHostId }));
+      return null;
+    }
+    if (!options2.resolveHost) throw new Error("project.host-offline");
+    return options2.resolveHost(hostId);
+  };`
+  },
+  {
+    id: 'SAVE_NORMALIZE',
+    marker: 'DSHA_PROJECT_SAVE_NORMALIZE',
+    old: `    async saveProject(input2) {
+      input2 = saveProjectSchema.parse(input2);
+      if (input2.reuseExistingRoot && options2.ownerHostId && options2.ownerHostId !== "local")
+        throw new Error("project.invalid-directory-open");`,
+    next: `    async saveProject(input2) {
+      input2 = saveProjectSchema.parse(input2);
+      // DSHA_PROJECT_SAVE_NORMALIZE: never persist the browser's local alias as an owner.
+      if (input2.hostId === "local" && typeof options2.ownerHostId === "string" && options2.ownerHostId.startsWith("remote:server:")) {
+        console.warn("[ZCODE_PROJECT_SAVE_NORMALIZE] " + JSON.stringify({ requestHostId: "local", normalizedHostId: options2.ownerHostId }));
+        input2 = { ...input2, hostId: options2.ownerHostId };
+      }
+      if (input2.reuseExistingRoot && options2.ownerHostId && options2.ownerHostId !== "local" && !options2.ownerHostId.startsWith("remote:server:"))
+        throw new Error("project.invalid-directory-open");`
+  },
+  {
+    id: 'REUSE_ROOT',
+    marker: 'DSHA_REUSE_ROOT',
+    old: `        if (hostId !== "local" || old || roots.length !== 1)
+          throw new Error("project.invalid-directory-open");`,
+    next: `        // DSHA_REUSE_ROOT: a server-owned host may reuse an existing root on itself.
+        if (hostId !== "local" && !hostId.startsWith("remote:server:") || old || roots.length !== 1)
+          throw new Error("project.invalid-directory-open");`
+  },
+  {
+    id: 'SESSION_BIND',
+    marker: 'DSHA_SESSION_PROJECT_BIND',
+    old: `    prepareSessionCreation: async (target2) => {
+      const prepared2 = (await taskIndexRepo.getProjectRepository()).reserveCreatedTask({
+        task: { ...target2, taskId: target2.sessionId },
+        projectId: target2.projectId,
+        creationCommand: target2.creationCommand,
+        additionalDirectories: target2.additionalDirectories
+      });
+      return { sessionId: prepared2.taskId, additionalDirectories: prepared2.additionalDirectories };
+    },`,
+    next: `    prepareSessionCreation: async (target2) => {
+      // DSHA_SESSION_PROJECT_BIND: V4 carries only workspaceId; resolve the real path and owner.
+      let workspacePath = target2?.workspacePath;
+      if (!workspacePath && typeof target2?.workspaceId === "string") {
+        const parsed = parseRemoteWorkspaceIdentity(target2.workspaceId);
+        workspacePath = parsed?.workspacePath ?? (target2.workspaceId.startsWith("/") ? target2.workspaceId : void 0);
+      }
+      const projectRepository = await taskIndexRepo.getProjectRepository();
+      let projectId = target2?.projectId;
+      if (!projectId && workspacePath) {
+        const match = projectRepository.readTree({ includeDeleted: false, includeTasks: false }).projects.find(
+          (candidate) => candidate.roots.some((root) => root.rootPath === workspacePath)
+        );
+        projectId = match?.id;
+      }
+      console.log("[ZCODE_SESSION_PROJECT_BIND] " + JSON.stringify({ requestWorkspaceId: target2?.workspaceId, resolvedWorkspacePath: workspacePath ?? null, projectId: projectId ?? null }));
+      const prepared2 = projectRepository.reserveCreatedTask({
+        task: { ...target2, ...(workspacePath ? { workspacePath } : {}), taskId: target2.sessionId },
+        projectId,
+        creationCommand: target2.creationCommand,
+        additionalDirectories: target2.additionalDirectories
+      });
+      return { sessionId: prepared2.taskId, additionalDirectories: prepared2.additionalDirectories };
+    },`
+  }
+];
+
+let source = fs.readFileSync(target, 'utf8');
+let changed = 0;
+const skipped = [];
+for (const edit of EDITS) {
+  if (source.includes(edit.marker)) {
+    skipped.push(edit.id);
+    continue;
+  }
+  const parts = source.split(edit.old);
+  if (parts.length !== 2) {
+    console.error('HOST_ALIAS_PATCH_MISMATCH ' + edit.id + ' count=' + (parts.length - 1));
+    process.exit(3);
+  }
+  source = parts.join(edit.next);
+  changed += 1;
+}
+if (changed === 0) {
+  console.log('HOST_ALIAS_PATCH already');
+  process.exit(0);
+}
+const tmp = target + '.dsha-tmp.js';
+fs.writeFileSync(tmp, source, 'utf8');
+try {
+  execFileSync(process.execPath, ['--check', tmp], { stdio: 'pipe' });
+} catch (error) {
+  fs.rmSync(tmp, { force: true });
+  console.error('HOST_ALIAS_PATCH_SYNTAX');
+  console.error(String((error && error.stderr) || (error && error.message) || '').slice(0, 1200));
+  process.exit(4);
+}
+fs.renameSync(tmp, target);
+console.log('HOST_ALIAS_PATCHED edits=' + changed + ' skipped=' + skipped.join(','));
+DSHA_PATCH_JS
+  node "$tmp" "$file"
+  local code=$?
+  rm -f "$tmp"
+  [ "$code" -eq 0 ] && return 0
+  say "HOST_ALIAS_PATCH_FAILED $code"
+  return 3
+}
+
 # 长期运行：node 必须留在前台并 exec 成容器主进程。
 # 后台化（setsid nohup … &）在这里必然被 proot 的 --kill-on-exit 收走：脚本一退出，
 # proot 退出，容器里的全部 tracee 一起消失，表现就是端口 3030 消失、HTTP 返回 000。
@@ -466,6 +630,9 @@ cmd_serve() {
   # cwd 保持在安装目录：进程身份（probe/stop）按 cwd + cmdline 核验，不能动。
   # 工作区改用 CLI 的显式参数：它会同时设置子进程 cwd 与 ZCODE_SERVER_WORKSPACE。
   require_workspace
+  # Host 身份别名必须在起服务前就位：补丁失败就明确拒绝启动，不能带着 host-offline 上线。
+  # 放在工作区校验之后：目录问题是用户输入，优先报出来。
+  ensure_host_alias_patch || { say "HOST_ALIAS_UNAVAILABLE"; exit 28; }
   mkdir -p "$Z" 2>/dev/null || true
   # exec 之前写记录：进程号不变，出生时刻不变，probe/stop 仍能按同一身份核验。
   echo "ZCODE_PID $$"

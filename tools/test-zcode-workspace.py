@@ -64,7 +64,9 @@ class WorkspaceTest(unittest.TestCase):
             '{\n  "name": "@ljwei-stak/zcode-cli",\n  "version": "3.17.1"\n}\n', encoding="utf8"
         )
         (package / "bin/zcode.mjs").write_text(ARGV_PROBE, encoding="utf8")
-        (package / "runtime/server/entry-http.js").write_text("//\n", encoding="utf8")
+        (package / "runtime/server/entry-http.js").write_text(
+            "// DSHA_LOCAL_HOST_ALIAS\n// DSHA_PROJECT_SAVE_NORMALIZE\n// DSHA_REUSE_ROOT\n// DSHA_SESSION_PROJECT_BIND\n", encoding="utf8"
+        )
         (self.home / ".ready").write_text("", encoding="utf8")
         self.workspace.mkdir(parents=True, exist_ok=True)
 
