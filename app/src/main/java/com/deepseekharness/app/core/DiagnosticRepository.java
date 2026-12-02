@@ -625,15 +625,52 @@ public final class DiagnosticRepository extends AndroidViewModel {
         t("最近操作与失败步骤", "Recent operations and failed steps"),
         t("查看检查结果", "Review results"),
         DiagnosticLog.read(getApplication()));
+    // ZCode 的草稿会话失败只能从页面 Console 看出阶段，这些行落在 files/zcode/runtime.log。
+    // 不接进报告的话，设备上没有 adb 就永远拿不到现场。
+    add(
+        rows,
+        "zcode-runtime",
+        DiagnosticReport.Health.INFO,
+        t("ZCode 运行日志", "ZCode runtime log"),
+        t("最近 24 KiB", "Last 24 KiB"),
+        zcodeRuntimeLog());
     String footer =
         com.deepseekharness.app.util.UiText.text(
             "\n建议操作\n证书或 npm 异常：点击「修复证书与 npm」。\n文件选择无返回：到插件页使用「其他文件选择器」。\n第三方插件导致启动失败：使用启动页的安全启动，再逐个恢复插件。\n存储不足：清理下载目录后重试，避免重新解压整个环境。\n\n隐私范围：未读取 API 配置、对话、终端命令或系统完整日志；没有自动上传此报告。可在下面补充复现步骤后复制或导出。\n");
     return new DiagnosticReport(t("DSHA 诊断报告\n", "DSHA diagnostic report\n"), rows, footer);
   }
 
+  /**
+   * ZCode 运行日志的尾部。
+   *
+   * <p>只读最近一段：ZCode 前端把草稿会话创建的四种失败收口压成同一句提示，真实阶段与原因码
+   * 只留在 Console（由 {@code ZcodeWebActivity.onConsoleMessage} 落盘）。没有这一段，用户不接
+   * adb 就交不出任何现场证据。内容在报告渲染时会再走一次统一脱敏。
+   */
+  private String zcodeRuntimeLog() {
+    File file = new File(getApplication().getFilesDir(), "zcode/runtime.log");
+    if (!file.isFile()) return t("ZCode 尚未运行。", "ZCode has not run yet.");
+    long length = file.length();
+    long from = Math.max(0L, length - 24L * 1024L);
+    try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(file, "r")) {
+      in.seek(from);
+      byte[] buffer = new byte[(int) (length - from)];
+      in.readFully(buffer);
+      String text = new String(buffer, java.nio.charset.StandardCharsets.UTF_8);
+      if (from > 0) {
+        // 从中间截断时丢掉第一行，避免半条记录被误读。
+        int newline = text.indexOf('\n');
+        if (newline >= 0) text = text.substring(newline + 1);
+      }
+      return text.isEmpty() ? t("暂无记录。", "No records yet.") : text;
+    } catch (Exception | LinkageError unreadable) {
+      return t("读取失败：", "Unreadable: ")
+          + SensitiveData.redact(String.valueOf(unreadable.getMessage()));
+    }
+  }
+
   /** Fixed host backup facts remain available even when guest execution is blocked. */
-  private DiagnosticReport.Check backupOperations() {
-    return new DiagnosticReport.Check(
+  private DiagnosticReport.Check backupOperations() {    return new DiagnosticReport.Check(
         "backup-operations",
         DiagnosticReport.Health.INFO,
         t("数据与备份", "Data and backups"),

@@ -14,6 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "app/src/main/java/com/deepseekharness/app/ui/ZcodeWebScripts.java"
 ACTIVITY = ROOT / "app/src/main/java/com/deepseekharness/app/ui/ZcodeWebActivity.java"
+DIAGNOSTICS = ROOT / "app/src/main/java/com/deepseekharness/app/core/DiagnosticRepository.java"
 
 NODE = shutil.which("node")
 
@@ -110,6 +111,13 @@ class WebDiagnosticsTest(unittest.TestCase):
         body = self.activity[self.activity.index("onConsoleMessage") :]
         self.assertIn("DIAGNOSTIC_PREFIX", body)
         self.assertIn("MessageLevel.ERROR", body)
+
+    def test_diagnostic_report_exposes_runtime_log(self):
+        """落盘了但导出里看不到等于没做：报告必须带上 zcode/runtime.log 的尾部。"""
+        source = DIAGNOSTICS.read_text(encoding="utf8")
+        self.assertIn('"zcode-runtime"', source)
+        self.assertIn('"zcode/runtime.log"', source)
+        self.assertIn("24L * 1024L", source, "必须只读尾部，不能把整份日志塞进报告")
 
     # ---------------------------------------------------------------- 真实执行
 
