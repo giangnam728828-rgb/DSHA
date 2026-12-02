@@ -1,5 +1,6 @@
 package com.deepseekharness.app.ui;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -79,6 +80,9 @@ public final class ZcodeWorkspacePickerActivity extends Activity {
     if (permissionPane != null) renderAll();
   }
 
+  // 这个页面是普通 Activity（没有 AndroidX 的 OnBackPressedDispatcher），返回键的"先回上层
+  // 目录、再退出"逻辑只能靠 onBackPressed 覆盖实现；targetSdk 33+ 的 lint 建议不适用于此处。
+  @SuppressLint("GestureBackNavigation")
   @Override
   public void onBackPressed() {
     if (browsePane != null && browsePane.getVisibility() == View.VISIBLE && canGoUp()) {
