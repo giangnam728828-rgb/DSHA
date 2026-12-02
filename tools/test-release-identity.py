@@ -15,7 +15,11 @@ identity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(identity)
 
 MOD_CERT = "a4b0413c67fa46dd30dc7e2bce3ad56151ed8bfde2a3315fff685baf786b5d5d"
-UPSTREAM_CERT = "e7e3a31a75946f2669194c972b3dd0c9aea3fc7c50a8b885d2dee710b22a53f5"
+# 本 fork 把 upstream 通道重定义成自己的签名包（包名与证书都与 mod 不同），用于不换签名的
+# 覆盖安装；官方 dsh.android.client 不再是本仓库的构建目标。
+UPSTREAM_CERT = "320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a"
+UPSTREAM_PACKAGE = "io.github.giangnam728828.dshazc"
+UPSTREAM_APP_NAME = "DSHA ZCode"
 
 
 def run(*argv):
@@ -30,18 +34,18 @@ class Resolution(unittest.TestCase):
         for name in (None, ""):
             value = identity.load(name)
             self.assertEqual(value["identity"], "upstream")
-            self.assertEqual(value["packageName"], "dsh.android.client")
+            self.assertEqual(value["packageName"], UPSTREAM_PACKAGE)
             self.assertEqual(value["certificateSha256"], UPSTREAM_CERT)
             self.assertEqual((value["appName"], value["keyAlias"], value["testSuffix"], value["devSuffix"]),
-                             ("DSHA", "androiddebugkey", ".SunsetRNE", ".SunsetDev"))
-        self.assertEqual(run("--field", "packageName"), (0, "dsh.android.client", ""))
+                             (UPSTREAM_APP_NAME, "androiddebugkey", ".SunsetRNE", ".SunsetDev"))
+        self.assertEqual(run("--field", "packageName"), (0, UPSTREAM_PACKAGE, ""))
 
     def test_upstream_branch(self):
         value = identity.load("upstream")
-        self.assertEqual(value["packageName"], "dsh.android.client")
+        self.assertEqual(value["packageName"], UPSTREAM_PACKAGE)
         self.assertEqual(value["certificateSha256"], UPSTREAM_CERT)
         self.assertEqual((value["appName"], value["keyAlias"], value["testSuffix"], value["devSuffix"], value["tagPrefix"]),
-                         ("DSHA", "androiddebugkey", ".SunsetRNE", ".SunsetDev", "dsha-build"))
+                         (UPSTREAM_APP_NAME, "androiddebugkey", ".SunsetRNE", ".SunsetDev", "dsha-build"))
         self.assertEqual((value["repository"], value["ref"], value["privateRepository"]),
                          ("DSH-APP/DSHA", "refs/heads/main", False))
         self.assertEqual(run("--identity", "upstream", "--field", "keyAlias"), (0, "androiddebugkey", ""))

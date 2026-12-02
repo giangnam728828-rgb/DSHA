@@ -756,7 +756,8 @@ public final class ZcodeRuntimeManagerTest {
     String described = manager.diagnostics().describe();
     assertTrue(described.contains("identity=JAVA_OWNED"));
     assertTrue(described.contains("pid=0"));
-    assertEquals(ZcodeRuntimeManager.Diagnostics.JAVA_OWNED, manager.diagnostics().identitySource());
+    assertEquals(
+        ZcodeRuntimeManager.Diagnostics.JAVA_OWNED, manager.diagnostics().identitySource());
     // 身份快照只记录 Guest 核验通过的进程；自有凭证下 identity 为 null 但状态仍 READY。
     assertEquals(null, manager.identity());
   }
@@ -809,9 +810,7 @@ public final class ZcodeRuntimeManagerTest {
     Control control = new Control();
     control.startResult =
         CommandResult.failed(
-            "SERVER_PORT_OCCUPIED 3030 (unknown)\n端口已监听但不属于可确认的 ZCode 进程，拒绝重复启动",
-            24,
-            10);
+            "SERVER_PORT_OCCUPIED 3030 (unknown)\n端口已监听但不属于可确认的 ZCode 进程，拒绝重复启动", 24, 10);
     build(control, new Http(), new Gate(), null);
     manager.start().get(10, TimeUnit.SECONDS);
 

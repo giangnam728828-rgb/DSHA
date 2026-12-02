@@ -731,17 +731,12 @@ public final class ZcodeWebActivity extends ComponentActivity {
     if (resultCode != RESULT_OK || data == null) return;
     String path = data.getStringExtra(ZcodeWorkspacePickerActivity.EXTRA_PATH);
     if (path == null || !ZcodeLocalHost.setWorkspace(this, path)) {
-      toast(
-          UiText.choose(
-              "这个目录不能作为项目目录，请换一个。", "That folder cannot be the project directory."));
+      toast(UiText.choose("这个目录不能作为项目目录，请换一个。", "That folder cannot be the project directory."));
       return;
     }
     if (runtime == null) return;
     reloadAfterWorkspaceChange = true;
-    toast(
-        UiText.choose(
-            "项目目录已设为 " + path + "，正在重启 ZCode 服务…",
-            "Workspace set to " + path + "; restarting ZCode…"));
+    toast(UiText.format("项目目录已设为 %s，正在重启 ZCode 服务…", path));
     runtime.restart();
   }
 
@@ -1057,7 +1052,8 @@ public final class ZcodeWebActivity extends ComponentActivity {
     @Override
     public void onPickWorkspace() {
       // 路径只能由原生选择器写入，页面传什么都不采纳。
-      startActivityForResult(ZcodeWorkspacePickerActivity.intent(ZcodeWebActivity.this), REQ_WORKSPACE);
+      startActivityForResult(
+          ZcodeWorkspacePickerActivity.intent(ZcodeWebActivity.this), REQ_WORKSPACE);
     }
 
     @Override

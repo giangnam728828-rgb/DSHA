@@ -86,6 +86,7 @@ public final class ZcodeRuntimeManager {
 
     /** 身份凭证来源：Java 持有的进程句柄，还是 Guest 侧完整进程身份。 */
     public static final String JAVA_OWNED = "JAVA_OWNED";
+
     public static final String GUEST_VERIFIED = "GUEST_VERIFIED";
     public static final String UNCONFIRMED = "UNCONFIRMED";
 
@@ -521,7 +522,8 @@ public final class ZcodeRuntimeManager {
         return;
       }
       String mode = forceInstall ? "repair" : "install";
-      log.event("INSTALL_DONE", targetVersion.isEmpty() ? mode : mode + " version=" + targetVersion);
+      log.event(
+          "INSTALL_DONE", targetVersion.isEmpty() ? mode : mode + " version=" + targetVersion);
     }
 
     transition(ZcodeRuntimeState.STARTING, "start");
@@ -702,7 +704,9 @@ public final class ZcodeRuntimeManager {
               + " guest_pid="
               + (guest.pid() > 0 ? guest.pid() : "unavailable")
               + " "
-              + (owned ? owner.describe() : (current == null ? "no-guest-identity" : current.describe())));
+              + (owned
+                  ? owner.describe()
+                  : (current == null ? "no-guest-identity" : current.describe())));
       return;
     }
     if (guestIdentityOk && guest.pageOk() && app.healthy() && !processOk) {
@@ -796,7 +800,8 @@ public final class ZcodeRuntimeManager {
       return new StopReport(StopOutcome.STOP_UNCONFIRMED, "owned-stop " + stopped.describe());
     }
     ZcodeControl.CommandResult probed = command(control::probe);
-    if (probed == null) return new StopReport(StopOutcome.STOP_UNCONFIRMED, "owned-probe-exception");
+    if (probed == null)
+      return new StopReport(StopOutcome.STOP_UNCONFIRMED, "owned-probe-exception");
     boolean portOpen = "1".equals(token(probed.output(), "ZCODE_PORT_OPEN"));
     ZcodeHealth.Result health = ZcodeHealth.check(fetch, BASE_URL);
     if (portOpen || health.healthy()) {

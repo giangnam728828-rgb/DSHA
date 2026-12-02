@@ -41,8 +41,12 @@ public final class ZcodeWebScriptsTest {
   @Test
   public void composePutsStylesBeforeAdapter() {
     String script = ZcodeWebScripts.compose("html{}", "console.log(1);");
-    assertTrue(script.startsWith("window.__DSHA_ZCODE_CSS__=\"html{}\";"));
-    assertTrue(script.endsWith("console.log(1);"));
+    int diagnostic = script.indexOf("__dshaZcDiagInstalled");
+    int styles = script.indexOf("window.__DSHA_ZCODE_CSS__=\"html{}\";");
+    int adapter = script.indexOf("console.log(1);");
+    assertTrue("诊断必须先于页面脚本安装，否则捕获不到早期失败", diagnostic >= 0 && diagnostic < styles);
+    assertTrue("样式必须先于适配器落地", styles >= 0 && styles < adapter);
+    assertTrue("适配器必须留在末尾", script.endsWith("console.log(1);"));
   }
 
   @Test

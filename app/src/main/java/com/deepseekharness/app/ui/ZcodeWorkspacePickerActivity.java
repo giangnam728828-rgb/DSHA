@@ -141,7 +141,9 @@ public final class ZcodeWorkspacePickerActivity extends Activity {
     Collections.sort(
         dirs,
         (left, right) ->
-            left.getName().toLowerCase(Locale.ROOT).compareTo(right.getName().toLowerCase(Locale.ROOT)));
+            left.getName()
+                .toLowerCase(Locale.ROOT)
+                .compareTo(right.getName().toLowerCase(Locale.ROOT)));
     return dirs;
   }
 
@@ -227,7 +229,8 @@ public final class ZcodeWorkspacePickerActivity extends Activity {
     adapter = new DirectoryAdapter();
     list.setAdapter(adapter);
     list.setOnItemClickListener((parent, view, position, id) -> enter(adapter.item(position)));
-    browsePane.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    browsePane.addView(
+        list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
     LinearLayout actions = new LinearLayout(this);
     actions.setOrientation(LinearLayout.HORIZONTAL);
@@ -248,8 +251,10 @@ public final class ZcodeWorkspacePickerActivity extends Activity {
 
     browsePane.addView(actions, matchWrap());
 
-    root.addView(permissionPane, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-    root.addView(browsePane, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    root.addView(
+        permissionPane, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    root.addView(
+        browsePane, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
     frame.addView(
         root,
@@ -402,7 +407,8 @@ public final class ZcodeWorkspacePickerActivity extends Activity {
         TextView icon = new TextView(ZcodeWorkspacePickerActivity.this);
         icon.setText("📁");
         icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        row.addView(icon, new LinearLayout.LayoutParams(dp(28), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(
+            icon, new LinearLayout.LayoutParams(dp(28), ViewGroup.LayoutParams.WRAP_CONTENT));
         icon.setTag("icon");
 
         TextView name = new TextView(ZcodeWorkspacePickerActivity.this);
@@ -410,7 +416,8 @@ public final class ZcodeWorkspacePickerActivity extends Activity {
         name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         name.setSingleLine(true);
         name.setTag("name");
-        row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(
+            name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView count = new TextView(ZcodeWorkspacePickerActivity.this);
         count.setTextColor(Color.parseColor("#6F7885"));

@@ -226,8 +226,7 @@ public final class ZcodeActivity extends Activity {
             ? View.VISIBLE
             : View.GONE);
     stop.setEnabled(state != ZcodeRuntimeState.STOPPING);
-    boolean workspaceProblem =
-        stateDetail != null && stateDetail.contains("WORKSPACE_UNAVAILABLE");
+    boolean workspaceProblem = stateDetail != null && stateDetail.contains("WORKSPACE_UNAVAILABLE");
     if (chooseDir != null) chooseDir.setVisibility(workspaceProblem ? View.VISIBLE : View.GONE);
   }
 

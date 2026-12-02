@@ -106,11 +106,7 @@ final class ZcodeWebScripts {
   static String compose(String css, String js) {
     String safeCss = css == null ? "" : css;
     String safeJs = js == null ? "" : js;
-    return DIAGNOSTIC_JS
-        + "\nwindow.__DSHA_ZCODE_CSS__="
-        + quote(safeCss)
-        + ";\n"
-        + safeJs;
+    return DIAGNOSTIC_JS + "\nwindow.__DSHA_ZCODE_CSS__=" + quote(safeCss) + ";\n" + safeJs;
   }
 
   /** 最小 JSON 字符串转义；只处理 JS 字面量会踩坑的字符，避免依赖 android.util.JSONObject。 */

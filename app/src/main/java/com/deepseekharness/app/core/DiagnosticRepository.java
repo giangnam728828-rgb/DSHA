@@ -670,7 +670,8 @@ public final class DiagnosticRepository extends AndroidViewModel {
   }
 
   /** Fixed host backup facts remain available even when guest execution is blocked. */
-  private DiagnosticReport.Check backupOperations() {    return new DiagnosticReport.Check(
+  private DiagnosticReport.Check backupOperations() {
+    return new DiagnosticReport.Check(
         "backup-operations",
         DiagnosticReport.Health.INFO,
         t("数据与备份", "Data and backups"),
