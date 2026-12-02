@@ -546,6 +546,12 @@ public final class ZcodeRuntimeManager {
       fail("INSTALL_DAMAGED", tail(preOutput));
       return;
     }
+    // 工作区缺失/不可写/被误指到安装目录：这不是安装问题，也不是端口问题，
+    // 单独报出来，避免用户按"修复安装"反复重装却始终起不来。
+    if (pre.exitCode() == 27 || preOutput.contains("WORKSPACE_UNAVAILABLE")) {
+      fail("WORKSPACE_UNAVAILABLE", tail(preOutput));
+      return;
+    }
     if (pre.exitCode() == 23 || preOutput.contains("SERVER_EXISTING_UNHEALTHY")) {
       // 已确认是自己的进程，只是页面没起来：不重复拉起，交给健康检查判定。
       transition(ZcodeRuntimeState.VERIFYING, "verify-existing");

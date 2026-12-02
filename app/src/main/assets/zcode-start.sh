@@ -24,17 +24,50 @@
 #
 # 退出码（供 Java 侧结构化判定，不再靠猜文本）：
 #   0  正常；21 安装不完整；23 已有实例但页面不健康；24 端口被别的进程占用；
-#   25 停止被拒绝；26 停止未确认。
+#   25 停止被拒绝；26 停止未确认；27 工作区不可用（缺失且建不出来/不可写/指向安装目录）。
 set -u
 
 export PATH="/root/dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
 
 Z="${ZCODE_HOME:-/root/.zcode-cli}"
 PORT="${ZCODE_PORT:-3030}"
+# 默认工作区必须与 DSHA 文件管理器（WorkspaceFilesActivity 的 linux/ubuntu/root/Documents）
+# 和 DSH 的 DSHA_WORKSPACE_DOCUMENTS 指向同一目录。
+# 不传 --workspace 时 CLI 会回退 process.cwd()，也就是下面的 CLI 安装目录——
+# 那会把 program files 当用户项目，工作区标识、文件索引和会话上下文全部错位。
+WS="${ZCODE_WORKSPACE:-/root/Documents}"
 BASE="http://127.0.0.1:$PORT/"
 PROBE="${TMPDIR:-/tmp}/.zcode-page-probe.html"
 REC="$Z/runtime.json"
 say() { echo "[zcode] $*"; }
+
+# 工作区校验：必须存在、是目录、可写，且绝不能是 CLI 安装目录本身。
+# 失败只报原因码与路径，不打印目录内容。
+WS_REASON=""
+resolve_workspace() {
+  local ws="$WS"
+  WS_REASON=""
+  case "$ws" in
+    /*) ;;
+    *) WS_REASON="WORKSPACE_NOT_ABSOLUTE"; return 1 ;;
+  esac
+  case "$ws" in
+    "$Z"|"$Z"/*) WS_REASON="WORKSPACE_IS_INSTALL_DIR"; return 1 ;;
+  esac
+  if [ ! -d "$ws" ]; then
+    mkdir -p "$ws" 2>/dev/null || { WS_REASON="WORKSPACE_CREATE_FAILED"; return 1; }
+  fi
+  [ -d "$ws" ] || { WS_REASON="WORKSPACE_NOT_DIRECTORY"; return 1; }
+  [ -w "$ws" ] || { WS_REASON="WORKSPACE_NOT_WRITABLE"; return 1; }
+  return 0
+}
+
+# 启动前统一闸门：解析工作区，失败时给出可判定的退出码 27。
+require_workspace() {
+  if resolve_workspace; then return 0; fi
+  say "WORKSPACE_UNAVAILABLE $WS_REASON"
+  exit 27
+}
 
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") >/dev/null 2>&1; }
 
@@ -218,7 +251,7 @@ write_record() {
 }
 
 cmd_inspect() {
-  local node nv inst disk want have
+  local node nv inst disk want have ws_state
   node=$(command -v node 2>/dev/null || true)
   nv=""
   if [ -n "$node" ]; then nv=$("$node" -p "process.versions.node" 2>/dev/null || true); fi
@@ -240,11 +273,19 @@ cmd_inspect() {
     fi
   fi
   disk=$(df -Pk "$Z" 2>/dev/null | awk 'NR==2{print $4}')
+  # 工作区只做只读判定，不创建目录：inspect 不能有副作用。
+  ws_state="ok"
+  case "$WS" in /*) ;; *) ws_state="not-absolute" ;; esac
+  case "$WS" in "$Z"|"$Z"/*) ws_state="install-dir" ;; esac
+  if [ "$ws_state" = "ok" ]; then [ -d "$WS" ] || ws_state="missing"; fi
+  if [ "$ws_state" = "ok" ]; then [ -w "$WS" ] || ws_state="read-only"; fi
   echo "ZCODE_HOME $Z"
   echo "ZCODE_NODE ${nv:-none}"
   echo "ZCODE_INSTALL $inst"
   echo "ZCODE_INSTALLED_VERSION ${have:-none}"
   echo "ZCODE_TARGET_VERSION ${want:-none}"
+  echo "ZCODE_WORKSPACE $WS"
+  echo "ZCODE_WORKSPACE_STATE $ws_state"
   echo "ZCODE_DISK_KB ${disk:-0}"
 }
 
@@ -349,7 +390,9 @@ cmd_start() {
   # 只报"可以新起"；真正的服务进程由 serve 以前台方式拉起，Java 侧持有它的 proot 进程。
   cd "$Z/package" 2>/dev/null || { say "NO_PACKAGE"; exit 21; }
   [ -f bin/zcode.mjs ] || { say "NO_ENTRY"; exit 21; }
+  require_workspace
   say "SERVER_IDLE $PORT"
+  say "SERVER_WORKSPACE $WS"
 }
 
 # 长期运行：node 必须留在前台并 exec 成容器主进程。
@@ -369,12 +412,16 @@ cmd_serve() {
   fi
   cd "$Z/package" 2>/dev/null || { say "NO_PACKAGE"; exit 21; }
   [ -f bin/zcode.mjs ] || { say "NO_ENTRY"; exit 21; }
+  # cwd 保持在安装目录：进程身份（probe/stop）按 cwd + cmdline 核验，不能动。
+  # 工作区改用 CLI 的显式参数：它会同时设置子进程 cwd 与 ZCODE_SERVER_WORKSPACE。
+  require_workspace
   mkdir -p "$Z" 2>/dev/null || true
   # exec 之前写记录：进程号不变，出生时刻不变，probe/stop 仍能按同一身份核验。
   echo "ZCODE_PID $$"
   write_record "$$" || say "RECORD_FAILED $$"
   say "SERVER_LAUNCH $PORT"
-  exec node bin/zcode.mjs --web --port "$PORT" --no-open
+  say "SERVER_WORKSPACE $WS"
+  exec node bin/zcode.mjs --web --port "$PORT" --no-open --workspace "$WS"
 }
 
 case "${1:-start}" in

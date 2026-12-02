@@ -142,7 +142,10 @@ class RuntimeVersionTest(unittest.TestCase):
 
     def test_expected_version_reaches_both_scripts(self):
         source = CONTROL.read_text(encoding="utf8")
-        self.assertIn('script(START_SCRIPT, "inspect", INSPECT_TIMEOUT_MS, versionEnv())', source)
+        self.assertIn(
+            'script(START_SCRIPT, "inspect", INSPECT_TIMEOUT_MS, versionEnv() + workspaceEnv())',
+            source,
+        )
         self.assertIn('"ZCODE_FORCE=1 " + versionEnv()', source)
         self.assertIn('"ZCODE_VERSION=" + RUNTIME_VERSION', source)
 

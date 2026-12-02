@@ -3378,6 +3378,28 @@
       "timeoutSeconds": 120,
       "environment": {},
       "reason": "ZCode 运行时版本判定：真实执行 zcode-install.sh --check 与 zcode-start.sh inspect，证明旧 .ready 存在但 package.json 版本落后时判定为 OUTDATED/outdated（不会被跳过），版本一致时 readiness 成立，文件残缺或缺少 package.json 时不算已安装；同时断言 Java 期望版本与脚本默认值一致、inspect/install 都显式传入期望版本、版本标记在安装成功后写入。不下载任何包，不接触设备。"
+    },
+    {
+      "path": "tools/test-zcode-workspace.py",
+      "stage": "fast",
+      "requires": [
+        "python39"
+      ],
+      "args": [],
+      "timeoutSeconds": 120,
+      "environment": {},
+      "reason": "ZCode 工作区隔离：真实执行 zcode-start.sh 的 inspect/serve/start，证明默认工作区是 /root/Documents 而不是 CLI 安装目录，serve 的 exec 参数确实带 --workspace（用真实 Node 桩回显 argv 与 cwd），cwd 仍留在安装目录以保住进程身份核验；指向安装目录、相对路径、建不出来的目录都以退出码 27 + WORKSPACE_UNAVAILABLE 拒绝，非法工作区不会真的拉起 CLI；inspect 只读不建目录；Java RUNTIME_WORKSPACE 与脚本默认值、WorkspaceFilesActivity 文档根目录三者一致。不下载包，不接触设备。"
+    },
+    {
+      "path": "tools/test-zcode-web-diagnostics.py",
+      "stage": "fast",
+      "requires": [
+        "python39"
+      ],
+      "args": [],
+      "timeoutSeconds": 30,
+      "environment": {},
+      "reason": "ZCode 页面诊断边界：注入脚本必须排在 mobile.js 之前、序列化 console 参数（否则 onConsoleMessage 只能拿到 [object Object]）、保留原始 console 行为、且明确不替换 WebSocket（诊断不能变成新的故障源）；原生侧落盘走 ZcodeFileLog，只收诊断前缀与 ERROR 级别，并有每秒条数与单条长度预算。纯静态断言，不运行 WebView。"
     }
   ]
 }

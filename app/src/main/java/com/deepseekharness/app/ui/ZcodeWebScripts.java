@@ -33,6 +33,50 @@ final class ZcodeWebScripts {
   /** 页面里的原生消息对象名；只有白名单来源能拿到。 */
   static final String BRIDGE_NAME = "DshaZcode";
 
+  /** 诊断行的统一前缀；原生侧据此区分"ZCode 自己打的普通日志"和"我们要求的诊断"。 */
+  static final String DIAGNOSTIC_PREFIX = "[dsha-zc]";
+
+  /**
+   * 只读诊断脚本，在 {@code mobile.js} 之前执行。
+   *
+   * <p>目的只有一个：把草稿会话创建这类失败的真实下层原因从页面里带出来。ZCode 前端把四种完全
+   * 不同的收口（明确拒绝、dispatch 抛异常、ACK 结构异常、创建后被回收）压成同一句"草稿会话创建
+   * 失败"，Console 里却已经有分模块的结构化 warn。这里把参数序列化成单行文本再输出，原生侧才能
+   * 通过 {@code onConsoleMessage} 拿到内容——直接传对象只会在那边变成 {@code [object Object]}。
+   *
+   * <p>边界：不碰 WebSocket、不碰 fetch、不碰任何协议状态，只包一层 console 与全局错误事件，
+   * 且始终调用原始 console 保持页面原有行为。包 WebSocket 会让诊断本身变成新的故障源，不值得。
+   */
+  static final String DIAGNOSTIC_JS =
+      "(function(){"
+          + "if(window.__dshaZcDiagInstalled)return;"
+          + "window.__dshaZcDiagInstalled=true;"
+          + "var P='"
+          + DIAGNOSTIC_PREFIX
+          + " ';"
+          // 必须先抓住原始 console.error：下面会替换 console.error，emit 若再调用 console.error
+          // 就会命中自己的过滤正则，形成无限递归直到栈溢出。
+          + "var rawError=console.error;"
+          + "function str(v){try{if(typeof v==='string')return v;"
+          + "if(v instanceof Error)return v.name+': '+v.message;"
+          + "return JSON.stringify(v);}catch(e){return String(v);}}"
+          + "function emit(kind,text){try{"
+          + "rawError.call(console,P+kind+' '+String(text).slice(0,1200));}catch(e){}}"
+          + "['error','warn'].forEach(function(level){"
+          + "var orig=console[level];"
+          + "console[level]=function(){"
+          + "try{var parts=[];for(var i=0;i<arguments.length;i+=1)parts.push(str(arguments[i]));"
+          + "var text=parts.join(' ');"
+          + "if(/draft|prewarm|createSession|session|workspace|protocol|transport/i.test(text)){"
+          + "emit('CONSOLE_'+level.toUpperCase(),text);}}catch(e){}"
+          + "return orig.apply(this,arguments);};});"
+          + "window.addEventListener('error',function(ev){"
+          + "emit('PAGE_ERROR',(ev&&ev.message?ev.message:'error')+' @'"
+          + "+(ev&&ev.filename?ev.filename:'?')+':'+((ev&&ev.lineno)||0));},true);"
+          + "window.addEventListener('unhandledrejection',function(ev){"
+          + "emit('UNHANDLED_REJECTION',str(ev&&ev.reason));},true);"
+          + "})();";
+
   /** ZCode 独立 WebView Profile；默认 Profile 留给 DSH。 */
   static final String PROFILE = "dsha-zcode";
 
@@ -58,11 +102,15 @@ final class ZcodeWebScripts {
         && (ZcodeWebSession.HOST.equals(host) || ZcodeWebSession.FALLBACK_HOST.equals(host));
   }
 
-  /** 把 CSS 与 JS 拼成一段 document-start 脚本；CSS 先落到全局变量供 JS 建 style。 */
+  /** 把诊断、CSS 与 JS 拼成一段 document-start 脚本；CSS 先落到全局变量供 JS 建 style。 */
   static String compose(String css, String js) {
     String safeCss = css == null ? "" : css;
     String safeJs = js == null ? "" : js;
-    return "window.__DSHA_ZCODE_CSS__=" + quote(safeCss) + ";\n" + safeJs;
+    return DIAGNOSTIC_JS
+        + "\nwindow.__DSHA_ZCODE_CSS__="
+        + quote(safeCss)
+        + ";\n"
+        + safeJs;
   }
 
   /** 最小 JSON 字符串转义；只处理 JS 字面量会踩坑的字符，避免依赖 android.util.JSONObject。 */

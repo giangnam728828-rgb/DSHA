@@ -49,6 +49,19 @@ public final class ZcodeGuestControl implements ZcodeControl {
   static final String RUNTIME_VERSION = "3.17.1";
 
   /**
+   * ZCode 的默认工作区，必须与 DSHA 文件管理器（{@code WorkspaceFilesActivity} 的 {@code
+   * linux/ubuntu/root/Documents}）和 DSH 的 {@code DSHA_WORKSPACE_DOCUMENTS} 指向同一个 Guest
+   * 目录。
+   *
+   * <p>不显式传入时，CLI 会退回 {@code process.cwd()}，而 {@code zcode-start.sh serve} 的 cwd
+   * 是 {@code <home>/package}——CLI 安装目录会被当成用户项目，工作区标识、文件索引与会话上下文全部错位。
+   *
+   * <p>必须与 {@code app/src/main/assets/zcode-start.sh} 里 {@code ZCODE_WORKSPACE} 的默认值一致，
+   * {@code tools/test-zcode-runtime-version.py} 会断言二者相等。
+   */
+  static final String RUNTIME_WORKSPACE = "/root/Documents";
+
+  /**
    * ZCode 所有 Guest 操作固定强制 PRoot。用常量而非读取全局设置：{@code settings.proroot} 无论开或关，
    * 都不改变 ZCode 的运行方式，也不会把用户偏好写回。单元测试据此断言"Proroot 配置不影响 ZCode"。
    */
@@ -85,7 +98,8 @@ public final class ZcodeGuestControl implements ZcodeControl {
   public CommandResult inspect() throws IOException {
     // 带上期望版本：脚本据此区分 ready / outdated。不带的话只凭 .ready 判定，
     // 改版本固定值后设备会一直停在旧运行时。
-    return script(START_SCRIPT, "inspect", INSPECT_TIMEOUT_MS, versionEnv());
+    // 同时带上工作区，让 inspect 如实报告它是否可写、是否被误指到安装目录。
+    return script(START_SCRIPT, "inspect", INSPECT_TIMEOUT_MS, versionEnv() + workspaceEnv());
   }
 
   @Override
@@ -99,10 +113,14 @@ public final class ZcodeGuestControl implements ZcodeControl {
     return "ZCODE_VERSION=" + RUNTIME_VERSION + " ";
   }
 
+  private static String workspaceEnv() {
+    return "ZCODE_WORKSPACE=" + RUNTIME_WORKSPACE + " ";
+  }
+
   @Override
   public CommandResult start() throws IOException {
-    // 只做启动前判定（复用 / 端口冲突 / 可以新起），不拉起服务本身。
-    return script(START_SCRIPT, "start", PRECHECK_TIMEOUT_MS);
+    // 只做启动前判定（复用 / 端口冲突 / 可以新起 / 工作区可用），不拉起服务本身。
+    return script(START_SCRIPT, "start", PRECHECK_TIMEOUT_MS, workspaceEnv());
   }
 
   @Override
@@ -183,7 +201,9 @@ public final class ZcodeGuestControl implements ZcodeControl {
 
   private String serveCommand(String body) {
     return writeCommand(body, HOME + "/" + START_SCRIPT)
-        + " && bash "
+        + " && "
+        + workspaceEnv()
+        + "bash "
         + HOME
         + "/"
         + START_SCRIPT

@@ -16,6 +16,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -45,6 +46,7 @@ import androidx.webkit.WebViewFeature;
 
 import com.deepseekharness.app.util.UiText;
 import com.deepseekharness.app.zcode.ZcodeBridge;
+import com.deepseekharness.app.zcode.ZcodeFileLog;
 import com.deepseekharness.app.zcode.ZcodeFileName;
 import com.deepseekharness.app.zcode.ZcodeNavPolicy;
 import com.deepseekharness.app.zcode.ZcodeRuntimeManager;
@@ -106,7 +108,16 @@ public final class ZcodeWebActivity extends ComponentActivity {
 
   private ZcodeRuntimeManager runtime;
   private ZcodeBridge bridge;
+  private ZcodeFileLog webLog;
   private int rendererRecoveries;
+
+  /** Console 落盘预算：诊断行本身不能变成新的卡顿源。按秒计数，超了直接丢。 */
+  private static final int CONSOLE_LINES_PER_SECOND = 20;
+
+  private static final int CONSOLE_MAX_CHARS = 1200;
+
+  private long consoleWindowSecond;
+  private int consoleLines;
 
   /** 运行时状态监听：恢复成功后自动把页面接回来，不需要用户再点一次。 */
   private final ZcodeRuntimeManager.Listener runtimeListener =
@@ -131,6 +142,7 @@ public final class ZcodeWebActivity extends ComponentActivity {
     session = new ZcodeWebSession();
     runtime = ZcodeRuntimeManager.from(this);
     bridge = new ZcodeBridge(new BridgeHost());
+    webLog = new ZcodeFileLog(this);
     if (saved != null) {
       String url = saved.getString(STATE_URL);
       String phase = saved.getString(STATE_PHASE);
@@ -587,6 +599,48 @@ public final class ZcodeWebActivity extends ComponentActivity {
   }
 
   private final class Chrome extends WebChromeClient {
+
+    /**
+     * 把页面 Console 接进 ZCode 运行日志。
+     *
+     * <p>只落两类：注入脚本产出的诊断行（{@code [dsha-zc] …}，参数已在页面里序列化成单行）和
+     * ERROR 级别。其余 console.log 不落盘——ZCode 前端调试输出量很大，全收会把日志冲光，
+     * 反而看不到真正有用的那几行。返回 {@code false} 让系统继续按默认方式输出到 logcat。
+     */
+    @Override
+    public boolean onConsoleMessage(ConsoleMessage message) {
+      if (message == null) return false;
+      try {
+        String text = message.message();
+        if (text == null || text.isEmpty()) return false;
+        boolean diagnostic = text.startsWith(ZcodeWebScripts.DIAGNOSTIC_PREFIX);
+        boolean severe = message.messageLevel() == ConsoleMessage.MessageLevel.ERROR;
+        if (!diagnostic && !severe) return false;
+        long second = System.currentTimeMillis() / 1000L;
+        if (second != consoleWindowSecond) {
+          consoleWindowSecond = second;
+          consoleLines = 0;
+        }
+        if (consoleLines >= CONSOLE_LINES_PER_SECOND) return false;
+        consoleLines++;
+        String clipped =
+            text.length() > CONSOLE_MAX_CHARS ? text.substring(0, CONSOLE_MAX_CHARS) + "…" : text;
+        if (webLog != null) {
+          webLog.event(
+              "WEB_CONSOLE",
+              message.messageLevel()
+                  + " "
+                  + message.sourceId()
+                  + ":"
+                  + message.lineNumber()
+                  + " "
+                  + clipped);
+        }
+      } catch (RuntimeException ignored) {
+        // 日志本身不能影响页面。
+      }
+      return false;
+    }
 
     @Override
     public void onProgressChanged(WebView view, int newProgress) {
