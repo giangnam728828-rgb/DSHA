@@ -106,33 +106,32 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          notes=$(cat <<'EOF'
-ZCode 设置页手机适配（P1）。可覆盖安装的正式签名包，源码 main @ ea5c47a。
-
-## 这一版改了什么
-手机上进入设置不再保留永久占位的 68px 图标侧栏：页面自己的设置导航收进左侧抽屉，正文改用整屏宽度。
-
-- 新增设置模式顶栏：左侧菜单开导航抽屉，中间显示「设置 · 当前分区」，分区切换后标题自动更新。
-- 抽屉里仍是 ZCode 原有的分区按钮（含分组标题与返回工作区），可用性与权限判断完全沿用，没有第二套设置入口。
-- 点分区、点抽屉外部、键盘弹出都会收起抽屉；Android 返回键优先关抽屉，其次才交回页面。
-- 导航文字与分组标题在抽屉内还原（上游 max-lg 会把它们压成 icon rail），按钮恢复 44dp 触摸高度。
-- 正文去掉桌面 inset 与面板圆角边框；两列以上字段在窄屏堆叠；输入框 16px 防输入缩放；长文本 anywhere 换行；pre/code 横向滚动。
-
-## 包信息
-- 包名 io.github.giangnam728828.dshazc，versionCode 357
-- 证书 SHA-256 320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a（与 v13 一致）
-- 签名 v3，用你的 zcode-release.jks（alias zcode）
-- 同包名同签名同 versionCode → 直接覆盖安装，不丢登录态和聊天数据
-
-## 本版不包含
-发送失败（草稿会话创建失败）的业务修复仍在上游 ZCode 源码里，见随包说明；DSHA 侧的 ZCode 版本仍固定 3.17.1。
-
-## 验收
-真机设置页 320/360/393/420dp 与横屏布局尚未在沙箱执行，请覆盖安装后按方案第十四节逐项检查。
-EOF
-)
+          {
+            echo 'ZCode 设置页手机适配（P1）。可覆盖安装的正式签名包。'
+            echo ''
+            echo '## 这一版改了什么'
+            echo '手机上进入设置不再保留永久占位的 68px 图标侧栏：页面自己的设置导航收进左侧抽屉，正文改用整屏宽度。'
+            echo ''
+            echo '- 新增设置模式顶栏：左侧菜单开导航抽屉，中间显示「设置 · 当前分区」，分区切换后标题自动更新。'
+            echo '- 抽屉里仍是 ZCode 原有的分区按钮（含分组标题与返回工作区），可用性与权限判断完全沿用，没有第二套设置入口。'
+            echo '- 点分区、点抽屉外部、键盘弹出都会收起抽屉；Android 返回键优先关抽屉，其次才交回页面。'
+            echo '- 导航文字与分组标题在抽屉内还原（上游 max-lg 会把它们压成 icon rail），按钮恢复 44dp 触摸高度。'
+            echo '- 正文去掉桌面 inset 与面板圆角边框；两列以上字段在窄屏堆叠；输入框 16px 防输入缩放；长文本 anywhere 换行；pre/code 横向滚动。'
+            echo ''
+            echo '## 包信息'
+            echo '- 包名 io.github.giangnam728828.dshazc，versionCode 357'
+            echo '- 证书 SHA-256 320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a（与 v13 一致）'
+            echo '- 签名 v3，用 zcode-release.jks（alias zcode）'
+            echo '- 同包名同签名同 versionCode → 直接覆盖安装，不丢登录态和聊天数据'
+            echo ''
+            echo '## 本版不包含'
+            echo '发送失败（草稿会话创建失败）的业务修复仍在上游 ZCode 源码里；DSHA 侧的 ZCode 版本仍固定 3.17.1。'
+            echo ''
+            echo '## 验收'
+            echo '真机设置页 320/360/393/420dp 与横屏布局尚未在沙箱执行，请覆盖安装后按方案第十四节逐项检查。'
+          } > notes.md
           gh release create dsha-zcode-mobile-settings \
             --repo "$GITHUB_REPOSITORY" \
             --title "ZCode 设置页手机适配 · 可覆盖正式签名包" \
-            --notes "$notes" \
+            --notes-file notes.md \
             out/DSHA-ZCode-MobileSettings-signed.apk
