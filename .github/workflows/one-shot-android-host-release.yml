@@ -1,0 +1,140 @@
+name: One-shot signed release (ZCode Android host)
+
+# 一次性工作流：给「工作区隔离 + 页面诊断」这一版打正式签名包，并在 CI 内直接发布
+# Release（大文件上传留在 GitHub 内网完成，避免本地代理上传 316MB 反复 502）。跑完即删。
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  inputs:
+    uses: ./.github/workflows/_node-inputs.yml
+    with:
+      rebuild_runtime: true
+      artifact: one-shot-inputs-v6
+  sign:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASSET_SHA: ${{ needs.inputs.outputs.sha256 }}
+      ASSET_FORMAT: ${{ needs.inputs.outputs.format }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - uses: ./.github/actions/android-sdk
+        with:
+          ndk: 'true'
+      - uses: ./.github/actions/restore-handoff
+        with:
+          artifact: ${{ needs.inputs.outputs.artifact }}
+      - name: Restore signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.DSHA_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.DSHA_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.DSHA_KEY_PASSWORD }}
+        run: |
+          set -eu
+          test -n "${KEYSTORE_B64:-}" || { echo 'missing DSHA_KEYSTORE_B64'; exit 1; }
+          test -n "${STORE_PASSWORD:-}" || { echo 'missing DSHA_KEYSTORE_PASSWORD'; exit 1; }
+          mkdir -p out
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/zcode-release.jks"
+          echo "DSHA_KEYSTORE=$RUNNER_TEMP/zcode-release.jks" >> "$GITHUB_ENV"
+          echo "DSHA_KEYSTORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_PASSWORD=${KEY_PASSWORD:-$STORE_PASSWORD}" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_ALIAS=zcode" >> "$GITHUB_ENV"
+      - name: Build and sign upstream release
+        run: |
+          set -eu
+          chmod +x gradlew
+          ./gradlew :app:assembleStandardRelease -Pdsha.identity=upstream \
+            --no-daemon --max-workers=2
+      - name: Verify signed APK
+        run: |
+          set -eu
+          buildtools=$(python3 tools/ci-toolchain.py --field buildTools)
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          apksigner="$sdk_root/build-tools/$buildtools/apksigner"
+          aapt2="$sdk_root/build-tools/$buildtools/aapt2"
+          shopt -s nullglob
+          candidates=(app/build/outputs/apk/standard/release/*.apk)
+          test "${#candidates[@]}" -ge 1
+          apk=$(ls -S "${candidates[@]}" | head -1)
+          cp "$apk" "out/DSHA-ZCode-AndroidHost-signed.apk"
+          "$aapt2" dump badging out/DSHA-ZCode-AndroidHost-signed.apk > out/badging.txt
+          "$apksigner" verify --verbose --print-certs out/DSHA-ZCode-AndroidHost-signed.apk > out/signature.txt
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" out/badging.txt)
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' out/signature.txt | head -1)
+          echo "package=$package"
+          echo "cert=$cert"
+          test "$package" = "io.github.giangnam728828.dshazc"
+          test "$cert" = "320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a"
+          sha256sum out/DSHA-ZCode-AndroidHost-signed.apk | tee out/SHA256SUMS
+          echo "APK_SHA=$(cut -d' ' -f1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+        id: verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DSHA-ZCode-AndroidHost-signed
+          path: |
+            out/DSHA-ZCode-AndroidHost-signed.apk
+            out/badging.txt
+            out/signature.txt
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download signed APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          mkdir -p out
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DSHA-ZCode-AndroidHost-signed --dir out
+          ls -la out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          {
+            echo 'ZCode Android 本机运行：设备身份 + 手机项目目录 + 原生目录选择器。可覆盖安装的正式签名包。'
+            echo ''
+            echo '## 这一版改了什么'
+            echo 'ZCode 的 Host 本来就是 CLI 自己（跑在 Ubuntu PRoot 里），缺的是「Android 本机」这层身份和真正落在手机存储里的工作区。'
+            echo ''
+            echo '- 设备身份：每次安装生成一次持久 deviceId，作为 ZCODE_SERVER_ID 传给 CLI；同时传 ZCODE_SERVER_NAME=本机（Android）。重启 App 或 Guest 后身份不变。'
+            echo '- 项目目录：新增原生手机存储选择器（浏览、进入、新建文件夹、选择此目录），选中的绝对路径写入 ZCODE_WORKSPACE。'
+            echo '- 路径映射：DSHA 的 PRoot 已把 /storage/emulated/0 bind 到 Guest 的 /sdcard，Node 与 Android 看到的是同一份文件；不传 content:// URI。'
+            echo '- 启动闸门：/sdcard 下的工作区必须真实存在且可写，存储根被拒绝，缺失目录报 WORKSPACE_PHONE_STORAGE_MISSING，绝不凭空创建。'
+            echo '- 界面：ZCode 顶栏新增项目目录按钮；「此电脑」在显示层改为「本机（Android）」，只改文本节点，跳过 script/code，不碰 WebSocket 与协议字段。'
+            echo '- 失败恢复：工作区不可用时，入口页出现「重新选择项目目录」。'
+            echo ''
+            echo '## 包信息'
+            echo '- 包名 io.github.giangnam728828.dshazc，versionCode 357'
+            echo '- 证书 SHA-256 320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a（与前几版一致）'
+            echo '- 同包名同签名同 versionCode → 直接覆盖安装'
+            echo ''
+            echo '## 仍未验证'
+            echo '- 真机未执行：沙箱没有 Android/PRoot 环境，目录选择器、重启链路与聊天全流程需要在设备上按验收清单确认。'
+            echo '- 草稿会话创建失败的上游修复仍缺 npm 发布凭据，本版不包含。'
+            echo ''
+            echo '## 验收'
+            echo '1) 进入 ZCode → 顶栏文件夹按钮 → 选择手机目录 → 服务重启后 /api/server-info 的 workspaces[0].path 应为该目录；'
+            echo '2) 在该目录新建项目并发送一条消息，确认 CLI 真实读到该目录下的文件；'
+            echo '3) 撤销存储授权或删除目录后重启，应看到 WORKSPACE_UNAVAILABLE 与「重新选择项目目录」。'
+          } > notes.md
+          gh release create dsha-zcode-android-host \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZCode Android 本机运行 · 可覆盖正式签名包" \
+            --notes-file notes.md \
+            out/DSHA-ZCode-AndroidHost-signed.apk
