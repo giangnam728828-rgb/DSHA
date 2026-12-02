@@ -1,0 +1,149 @@
+name: One-shot signed release (ZCode host alias)
+
+# 一次性工作流：给「standalone Host 别名修复」这一版打正式签名包，并在 CI 内直接发布
+# Release（大文件上传留在 GitHub 内网完成，避免本地代理上传 316MB 反复 502）。跑完即删。
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  inputs:
+    uses: ./.github/workflows/_node-inputs.yml
+    with:
+      rebuild_runtime: true
+      artifact: one-shot-inputs-v7
+  sign:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASSET_SHA: ${{ needs.inputs.outputs.sha256 }}
+      ASSET_FORMAT: ${{ needs.inputs.outputs.format }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - uses: ./.github/actions/android-sdk
+        with:
+          ndk: 'true'
+      - uses: ./.github/actions/restore-handoff
+        with:
+          artifact: ${{ needs.inputs.outputs.artifact }}
+      - name: Restore signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.DSHA_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.DSHA_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.DSHA_KEY_PASSWORD }}
+        run: |
+          set -eu
+          test -n "${KEYSTORE_B64:-}" || { echo 'missing DSHA_KEYSTORE_B64'; exit 1; }
+          test -n "${STORE_PASSWORD:-}" || { echo 'missing DSHA_KEYSTORE_PASSWORD'; exit 1; }
+          mkdir -p out
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/zcode-release.jks"
+          echo "DSHA_KEYSTORE=$RUNNER_TEMP/zcode-release.jks" >> "$GITHUB_ENV"
+          echo "DSHA_KEYSTORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_PASSWORD=${KEY_PASSWORD:-$STORE_PASSWORD}" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_ALIAS=zcode" >> "$GITHUB_ENV"
+      - name: Build and sign upstream release
+        run: |
+          set -eu
+          chmod +x gradlew
+          ./gradlew :app:assembleStandardRelease -Pdsha.identity=upstream \
+            --no-daemon --max-workers=2
+      - name: Verify signed APK
+        run: |
+          set -eu
+          buildtools=$(python3 tools/ci-toolchain.py --field buildTools)
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          apksigner="$sdk_root/build-tools/$buildtools/apksigner"
+          aapt2="$sdk_root/build-tools/$buildtools/aapt2"
+          shopt -s nullglob
+          candidates=(app/build/outputs/apk/standard/release/*.apk)
+          test "${#candidates[@]}" -ge 1
+          apk=$(ls -S "${candidates[@]}" | head -1)
+          cp "$apk" "out/DSHA-ZCode-HostAlias-signed.apk"
+          "$aapt2" dump badging out/DSHA-ZCode-HostAlias-signed.apk > out/badging.txt
+          "$apksigner" verify --verbose --print-certs out/DSHA-ZCode-HostAlias-signed.apk > out/signature.txt
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" out/badging.txt)
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' out/signature.txt | head -1)
+          echo "package=$package"
+          echo "cert=$cert"
+          test "$package" = "io.github.giangnam728828.dshazc"
+          test "$cert" = "320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a"
+          sha256sum out/DSHA-ZCode-HostAlias-signed.apk | tee out/SHA256SUMS
+          echo "APK_SHA=$(cut -d' ' -f1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+        id: verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DSHA-ZCode-HostAlias-signed
+          path: |
+            out/DSHA-ZCode-HostAlias-signed.apk
+            out/badging.txt
+            out/signature.txt
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download signed APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          mkdir -p out
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DSHA-ZCode-HostAlias-signed --dir out
+          ls -la out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          {
+            echo 'ZCode standalone Host 别名修复：浏览器说的「本机」就是这台 Standalone Server。可覆盖安装的正式签名包。'
+            echo ''
+            echo '## 根因'
+            echo '上游 3.17.1 的 standalone server 用 remote:server:<id> 当 ownerHostId，route() 只接受它或空值。'
+            echo '浏览器把「此电脑」表示为 hostId=local，于是 readProjects/readDirectory/saveProject 全部 project.host-offline。'
+            echo 'V4 createSession 又只送 workspaceId，服务端预留任务需要 workspacePath 与 projectId，草稿会话因此建不起来。'
+            echo ''
+            echo '## 这一版怎么修'
+            echo '- local 只映射到当前服务自己的 ownerHostId；其他 hostId 仍走原路由，远程设备照样 offline。'
+            echo '- 写库前把 local 归一化成 ownerHostId，项目归属不再写成 local，也不会误触 project.host-immutable。'
+            echo '- 只放开「服务自身身份」复用已有根目录，其他远程身份不变。'
+            echo '- createSession 按 workspaceId 解析真实路径并绑定所属项目；找不到项目仍按上游 project.remote-project-required 拒绝，不伪造 ACK。'
+            echo '- 补丁在 serve 启动前逐条精确匹配，任一处不匹配就拒绝启动（exit 28 / HOST_ALIAS_UNAVAILABLE），不会带着旧行为上线。'
+            echo ''
+            echo '## 已在本机验证（真实 3.17.1 运行时）'
+            echo '- readProjects({hostId:"local"}) 由 project.host-offline 变为正常返回。'
+            echo '- saveProject({hostId:"local"}) 落库 hostId=remote:server:android-test123。'
+            echo '- reuseExistingRoot 不再报 project.invalid-directory-open，重复打开返回同一项目，不产生重复。'
+            echo '- createSession 在项目内解析出 projectId 并写入 tasks 表（host_id/project_id/workspace_path 均正确）。'
+            echo '- 非项目路径仍返回 project.remote-project-required，远程 hostId 仍返回 project.host-offline。'
+            echo ''
+            echo '## 包信息'
+            echo '- 包名 io.github.giangnam728828.dshazc，versionCode 357'
+            echo '- 证书 SHA-256 320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a（与前几版一致）'
+            echo '- 同包名同签名同 versionCode → 直接覆盖安装'
+            echo ''
+            echo '## 仍未验证'
+            echo '- 真机未执行：沙箱没有 Android/PRoot 环境，目录选择器、重启链路与整段聊天需在设备上确认。'
+            echo '- 模型回复未跑通：沙箱没有登录态与 API Key，createSession 已推进到 provider 检查才停止。'
+            echo ''
+            echo '## 验收'
+            echo '1) 新建项目不再出现 project.host-offline；项目应出现在列表里，归属为本机。'
+            echo '2) 选中项目后创建会话；失败请回传 files/zcode/runtime.log 中 [ZCODE_...] 开头的行。'
+            echo '3) 发送一条消息确认模型回复。'
+          } > notes.md
+          gh release create dsha-zcode-host-alias \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZCode Host 别名修复 · 可覆盖正式签名包" \
+            --notes-file notes.md \
+            out/DSHA-ZCode-HostAlias-signed.apk
