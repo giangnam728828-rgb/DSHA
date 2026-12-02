@@ -1,0 +1,141 @@
+name: One-shot signed release (ZCode runtime gate)
+
+# 一次性工作流：给「安装器版本闸门」这一版打正式签名包，并在 CI 内直接发布 Release
+# （大文件上传留在 GitHub 内网完成，避免本地代理上传 316MB 反复 502）。跑完即删。
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  inputs:
+    uses: ./.github/workflows/_node-inputs.yml
+    with:
+      rebuild_runtime: true
+      artifact: one-shot-inputs-v4
+  sign:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ASSET_SHA: ${{ needs.inputs.outputs.sha256 }}
+      ASSET_FORMAT: ${{ needs.inputs.outputs.format }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - uses: ./.github/actions/android-sdk
+        with:
+          ndk: 'true'
+      - uses: ./.github/actions/restore-handoff
+        with:
+          artifact: ${{ needs.inputs.outputs.artifact }}
+      - name: Restore signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.DSHA_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.DSHA_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.DSHA_KEY_PASSWORD }}
+        run: |
+          set -eu
+          test -n "${KEYSTORE_B64:-}" || { echo 'missing DSHA_KEYSTORE_B64'; exit 1; }
+          test -n "${STORE_PASSWORD:-}" || { echo 'missing DSHA_KEYSTORE_PASSWORD'; exit 1; }
+          mkdir -p out
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/zcode-release.jks"
+          echo "DSHA_KEYSTORE=$RUNNER_TEMP/zcode-release.jks" >> "$GITHUB_ENV"
+          echo "DSHA_KEYSTORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_PASSWORD=${KEY_PASSWORD:-$STORE_PASSWORD}" >> "$GITHUB_ENV"
+          echo "DSHA_KEY_ALIAS=zcode" >> "$GITHUB_ENV"
+      - name: Build and sign upstream release
+        run: |
+          set -eu
+          chmod +x gradlew
+          ./gradlew :app:assembleStandardRelease -Pdsha.identity=upstream \
+            --no-daemon --max-workers=2
+      - name: Verify signed APK
+        run: |
+          set -eu
+          buildtools=$(python3 tools/ci-toolchain.py --field buildTools)
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          apksigner="$sdk_root/build-tools/$buildtools/apksigner"
+          aapt2="$sdk_root/build-tools/$buildtools/aapt2"
+          shopt -s nullglob
+          candidates=(app/build/outputs/apk/standard/release/*.apk)
+          test "${#candidates[@]}" -ge 1
+          apk=$(ls -S "${candidates[@]}" | head -1)
+          cp "$apk" "out/DSHA-ZCode-RuntimeGate-signed.apk"
+          "$aapt2" dump badging out/DSHA-ZCode-RuntimeGate-signed.apk > out/badging.txt
+          "$apksigner" verify --verbose --print-certs out/DSHA-ZCode-RuntimeGate-signed.apk > out/signature.txt
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" out/badging.txt)
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' out/signature.txt | head -1)
+          echo "package=$package"
+          echo "cert=$cert"
+          test "$package" = "io.github.giangnam728828.dshazc"
+          test "$cert" = "320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a"
+          sha256sum out/DSHA-ZCode-RuntimeGate-signed.apk | tee out/SHA256SUMS
+          echo "APK_SHA=$(cut -d' ' -f1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+        id: verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DSHA-ZCode-RuntimeGate-signed
+          path: |
+            out/DSHA-ZCode-RuntimeGate-signed.apk
+            out/badging.txt
+            out/signature.txt
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download signed APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          mkdir -p out
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name DSHA-ZCode-RuntimeGate-signed --dir out
+          ls -la out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          {
+            echo 'ZCode 运行时版本闸门（安装器修复）。可覆盖安装的正式签名包。'
+            echo ''
+            echo '## 这一版改了什么'
+            echo '以前改了固定版本号，设备也不会升级：Java 侧只要 ZCODE_INSTALL=ready 就跳过安装，而 ready 只由「.ready 文件 + 两个文件存在」推出，不含版本。'
+            echo ''
+            echo '- zcode-install.sh 增加 install_state()/--check：package.json 版本等于期望版本才 READY，落后报 OUTDATED。'
+            echo '- 安装成功后原子写 .installed-version；老安装缺标记只补写不重装。'
+            echo '- zcode-start.sh inspect 输出 ZCODE_INSTALLED_VERSION / ZCODE_TARGET_VERSION，不一致时 ZCODE_INSTALL=outdated。'
+            echo '- ZcodeGuestControl 用 RUNTIME_VERSION 常量显式传 ZCODE_VERSION，避免脚本默认值与 APK 期望值漂移。'
+            echo '- ZcodeRuntimeManager 只把 ready 当已安装，outdated 走重装并记录 RUNTIME_OUTDATED。'
+            echo ''
+            echo '## 包信息'
+            echo '- 包名 io.github.giangnam728828.dshazc，versionCode 357'
+            echo '- 证书 SHA-256 320ba94ffd6acbdd2bc21a852c4b69c0f3671b8c35be27e2b9a80c7153c49f4a（与 v13 一致）'
+            echo '- 签名 v3，用 zcode-release.jks（alias zcode）'
+            echo '- 同包名同签名同 versionCode → 直接覆盖安装，不丢登录态和聊天数据'
+            echo ''
+            echo '## 这一版的设备侧行为'
+            echo '固定版本仍是 3.17.1，所以升级后设备上的 ZCode 运行时不变，行为与上一版一致。'
+            echo '这一版的作用是让「改版本固定值」这件事从此真正生效：等 3.17.2 发布后，只需改 RUNTIME_VERSION 一行，设备会因 ZCODE_INSTALL=outdated 自动重装，不需要再依赖 .ready 是否存在的偶然性。'
+            echo ''
+            echo '## 本版不包含'
+            echo '发送失败（草稿会话创建失败）的业务修复仍在上游 ZCode 源码里，需要先发布新的社区 CLI 包。'
+            echo ''
+            echo '## 验收'
+            echo '可用 `zcode-start.sh inspect` 观察 ZCODE_INSTALLED_VERSION 与 ZCODE_TARGET_VERSION 是否都为 3.17.1。'
+          } > notes.md
+          gh release create dsha-zcode-runtime-gate \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZCode 运行时版本闸门 · 可覆盖正式签名包" \
+            --notes-file notes.md \
+            out/DSHA-ZCode-RuntimeGate-signed.apk
