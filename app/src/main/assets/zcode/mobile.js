@@ -27,8 +27,64 @@
     workspace: zh ? '工作台' : 'Workspace',
     settings: zh ? '设置' : 'Settings',
     settingsNav: zh ? '设置导航' : 'Settings sections',
-    settingsFallback: zh ? '设置' : 'Settings'
+    settingsFallback: zh ? '设置' : 'Settings',
+    projectDir: zh ? '项目目录' : 'Project folder'
   };
+
+  /*
+   * 本机名称：ZCode 把「本地」这一项固定渲染成「此电脑」——那是桌面版的说法。
+   * DSHA 里 CLI 就跑在这台手机上，所以只在显示层把它改成本机名称。
+   *
+   * 只改文本节点，不碰按钮、不改事件、不碰任何协议字段；React 重渲染覆盖掉之后，
+   * 下一轮 refresh 会再改一次。跳过 script/style/textarea/code，避免污染脚本与代码块。
+   */
+  var LOCAL_NAME = zh ? '本机（Android）' : 'This phone (Android)';
+  var LOCAL_PHRASE = [
+    ['此电脑', LOCAL_NAME],
+    ['This PC', LOCAL_NAME],
+    ['在你的电脑上', zh ? '在这台手机上' : 'on this phone'],
+    ['on your computer', 'on this phone']
+  ];
+
+  function relabel() {
+    var body = document.body;
+    if (!body || !body.textContent) return;
+    // 快路径：整页没有目标短语时不做 TreeWalker，避免每 350ms 全量遍历。
+    var hit = false;
+    for (var i = 0; i < LOCAL_PHRASE.length; i += 1) {
+      if (body.textContent.indexOf(LOCAL_PHRASE[i][0]) >= 0) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) return;
+    var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, null);
+    var node;
+    while ((node = walker.nextNode())) {
+      var parent = node.parentElement;
+      if (!parent) continue;
+      var name = String(parent.tagName || '').toUpperCase();
+      if (
+        name === 'SCRIPT' ||
+        name === 'STYLE' ||
+        name === 'TEXTAREA' ||
+        name === 'CODE' ||
+        name === 'PRE'
+      ) {
+        continue;
+      }
+      if (parent.closest('#dsha-zc-topbar')) continue;
+      var value = node.nodeValue;
+      if (!value) continue;
+      var next = value;
+      for (var p = 0; p < LOCAL_PHRASE.length; p += 1) {
+        if (next.indexOf(LOCAL_PHRASE[p][0]) >= 0) {
+          next = next.split(LOCAL_PHRASE[p][0]).join(LOCAL_PHRASE[p][1]);
+        }
+      }
+      if (next !== value) node.nodeValue = next;
+    }
+  }
 
   function phone() {
     try {
@@ -300,6 +356,11 @@
       '<span id="dsha-zc-brand">ZCode</span>' +
       '<span id="dsha-zc-session"></span>' +
       '</div>' +
+      '<button id="dsha-zc-workspace" type="button" aria-label="' +
+      labels.projectDir +
+      '">' +
+      svg('<path d="M3 7h6l2 2h10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', 19) +
+      '</button>' +
       '<button id="dsha-zc-model" type="button" aria-label="' +
       labels.model +
       '">' +
@@ -316,6 +377,10 @@
     $('#dsha-zc-menu', bar).addEventListener('click', toggleDrawer);
     scrim.addEventListener('click', closeDrawer);
     $('#dsha-zc-model', bar).addEventListener('click', openModelPicker);
+    // 目录选择只能由原生完成：页面只负责按一下，路径由原生写回并重启服务。
+    $('#dsha-zc-workspace', bar).addEventListener('click', function () {
+      post({ type: 'pick-workspace' });
+    });
     bar.addEventListener('click', function (event) {
       event.stopPropagation();
     });
@@ -468,6 +533,11 @@
       }
       var chatMenu = document.getElementById('dsha-zc-menu');
       if (chatMenu) chatMenu.setAttribute('aria-label', labels.menu);
+      var workspaceButton = document.getElementById('dsha-zc-workspace');
+      if (workspaceButton) {
+        workspaceButton.style.display = 'inline-flex';
+        workspaceButton.setAttribute('aria-label', labels.projectDir);
+      }
     }
 
     if (settingsMode) {
@@ -480,9 +550,14 @@
       );
       var settingsModel = document.getElementById('dsha-zc-model');
       if (settingsModel) settingsModel.style.display = 'none';
+      var settingsWorkspace = document.getElementById('dsha-zc-workspace');
+      if (settingsWorkspace) settingsWorkspace.style.display = 'none';
       var settingsMenu = document.getElementById('dsha-zc-menu');
       if (settingsMenu) settingsMenu.setAttribute('aria-label', labels.settingsNav);
     }
+
+    // 页面自己的文案（「此电脑」）在每次渲染后都可能被 React 重写，放在最后统一纠正。
+    relabel();
 
     if (window.__dshaZcodeAuthWatch && state.composer) {
       window.__dshaZcodeAuthWatch = false;

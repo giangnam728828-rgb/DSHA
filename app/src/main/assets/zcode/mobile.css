@@ -127,6 +127,15 @@ html.dsha-zc-phone.dsha-zc-chat #dsha-zc-topbar {
   color: var(--color-foreground-subtle, #b5b5b5);
 }
 
+/* 项目目录：纯图标按钮，点击后由原生打开手机目录选择器。 */
+#dsha-zc-workspace {
+  color: var(--color-foreground-subtle, #b5b5b5);
+}
+
+#dsha-zc-workspace:active {
+  background: var(--color-surface, rgba(255, 255, 255, 0.08));
+}
+
 #dsha-zc-model-name {
   min-width: 0;
   overflow: hidden;

@@ -73,6 +73,9 @@ public final class ZcodeBridgeProtocol {
       case "blob-download" -> new Command(method, blob(params));
       case "adapter", "adapter-mismatch" -> new Command("adapter", adapter(method, params));
       case "auth-complete" -> new Command(method, Map.of());
+      // 打开原生项目目录选择器：只切换工作区，不接受页面传来的路径，
+      // 避免网页把任意字符串塞成工作区。
+      case "pick-workspace" -> new Command(method, Map.of());
       default -> throw new Rejected(Reason.UNKNOWN_METHOD, method);
     };
   }

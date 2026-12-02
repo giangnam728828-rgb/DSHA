@@ -48,6 +48,7 @@ import com.deepseekharness.app.util.UiText;
 import com.deepseekharness.app.zcode.ZcodeBridge;
 import com.deepseekharness.app.zcode.ZcodeFileLog;
 import com.deepseekharness.app.zcode.ZcodeFileName;
+import com.deepseekharness.app.zcode.ZcodeLocalHost;
 import com.deepseekharness.app.zcode.ZcodeNavPolicy;
 import com.deepseekharness.app.zcode.ZcodeRuntimeManager;
 import com.deepseekharness.app.zcode.ZcodeRuntimeState;
@@ -77,6 +78,7 @@ public final class ZcodeWebActivity extends ComponentActivity {
 
   private static final int REQ_FILE = 9101;
   private static final int REQ_SAVE = 9102;
+  private static final int REQ_WORKSPACE = 9103;
 
   /** 单次最多选 10 个文件，总量 512 MiB；超出直接拒绝并提示，不静默截断。 */
   private static final int MAX_UPLOAD_FILES = 10;
@@ -119,12 +121,20 @@ public final class ZcodeWebActivity extends ComponentActivity {
   private long consoleWindowSecond;
   private int consoleLines;
 
+  /** 用户刚换过项目目录：服务重启到 READY 后必须强制重载，页面才会用新的 server-info。 */
+  private boolean reloadAfterWorkspaceChange;
+
   /** 运行时状态监听：恢复成功后自动把页面接回来，不需要用户再点一次。 */
   private final ZcodeRuntimeManager.Listener runtimeListener =
       (previous, state, detail) ->
           main.post(
               () -> {
                 if (state != ZcodeRuntimeState.READY || web == null) return;
+                if (reloadAfterWorkspaceChange) {
+                  reloadAfterWorkspaceChange = false;
+                  loadPage(pageUrl());
+                  return;
+                }
                 if (errorPane != null && errorPane.getVisibility() == View.VISIBLE) {
                   rendererLost = false;
                   hideError();
@@ -704,7 +714,35 @@ public final class ZcodeWebActivity extends ComponentActivity {
     }
     if (requestCode == REQ_SAVE) {
       savePicked(resultCode, data);
+      return;
     }
+    if (requestCode == REQ_WORKSPACE) {
+      applyWorkspace(resultCode, data);
+    }
+  }
+
+  /**
+   * 用户选完项目目录：写入本机身份存储，重启服务让 {@code ZCODE_WORKSPACE} 生效。
+   *
+   * <p>不在此处直接改 WebView 状态：新的 {@code /api/server-info} 只有在服务重启后才会返回新
+   * {@code workspaces[0].path}，提前重载页面只会拿到旧值。重启完成由运行时监听统一触发重载。
+   */
+  private void applyWorkspace(int resultCode, Intent data) {
+    if (resultCode != RESULT_OK || data == null) return;
+    String path = data.getStringExtra(ZcodeWorkspacePickerActivity.EXTRA_PATH);
+    if (path == null || !ZcodeLocalHost.setWorkspace(this, path)) {
+      toast(
+          UiText.choose(
+              "这个目录不能作为项目目录，请换一个。", "That folder cannot be the project directory."));
+      return;
+    }
+    if (runtime == null) return;
+    reloadAfterWorkspaceChange = true;
+    toast(
+        UiText.choose(
+            "项目目录已设为 " + path + "，正在重启 ZCode 服务…",
+            "Workspace set to " + path + "; restarting ZCode…"));
+    runtime.restart();
   }
 
   private void deliverFiles(int resultCode, Intent data) {
@@ -1014,6 +1052,12 @@ public final class ZcodeWebActivity extends ComponentActivity {
       // 登录页回到 ZCode 来源时，页面自己会刷新；这里只补一次当前页面状态。
       if (web != null && ZcodeWebSession.isZcodeUrl(web.getUrl()))
         session.markReady(web.getUrl(), session.getGeneration());
+    }
+
+    @Override
+    public void onPickWorkspace() {
+      // 路径只能由原生选择器写入，页面传什么都不采纳。
+      startActivityForResult(ZcodeWorkspacePickerActivity.intent(ZcodeWebActivity.this), REQ_WORKSPACE);
     }
 
     @Override

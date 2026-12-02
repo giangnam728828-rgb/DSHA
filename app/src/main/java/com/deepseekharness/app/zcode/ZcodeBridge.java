@@ -29,6 +29,9 @@ public final class ZcodeBridge {
 
     void onAuthComplete();
 
+    /** 打开原生项目目录选择器；路径由原生选择后写入，页面无法指定。 */
+    void onPickWorkspace();
+
     void onRejected(String reason);
   }
 
@@ -80,6 +83,7 @@ public final class ZcodeBridge {
       case "blob-download" -> saveBlob(params);
       case "adapter" -> host.onAdapter(params.get("status"), params.get("version"));
       case "auth-complete" -> host.onAuthComplete();
+      case "pick-workspace" -> host.onPickWorkspace();
       default -> host.onRejected(ZcodeBridgeProtocol.Reason.UNKNOWN_METHOD.name());
     }
   }

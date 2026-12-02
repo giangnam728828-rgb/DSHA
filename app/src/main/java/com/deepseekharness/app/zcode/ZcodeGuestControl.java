@@ -49,15 +49,10 @@ public final class ZcodeGuestControl implements ZcodeControl {
   static final String RUNTIME_VERSION = "3.17.1";
 
   /**
-   * ZCode 的默认工作区，必须与 DSHA 文件管理器（{@code WorkspaceFilesActivity} 的 {@code
-   * linux/ubuntu/root/Documents}）和 DSH 的 {@code DSHA_WORKSPACE_DOCUMENTS} 指向同一个 Guest
-   * 目录。
+   * 未选择项目目录时的兜底工作区，必须与 {@code zcode-start.sh} 的默认值一致。
    *
-   * <p>不显式传入时，CLI 会退回 {@code process.cwd()}，而 {@code zcode-start.sh serve} 的 cwd
-   * 是 {@code <home>/package}——CLI 安装目录会被当成用户项目，工作区标识、文件索引与会话上下文全部错位。
-   *
-   * <p>必须与 {@code app/src/main/assets/zcode-start.sh} 里 {@code ZCODE_WORKSPACE} 的默认值一致，
-   * {@code tools/test-zcode-runtime-version.py} 会断言二者相等。
+   * <p>实际使用的工作区由 {@link ZcodeLocalHost#workspace(Context)} 决定：用户在选择器里选过就用
+   * 那个目录，没选过才回到这里。常量保留给测试做三处一致性断言。
    */
   static final String RUNTIME_WORKSPACE = "/root/Documents";
 
@@ -113,8 +108,35 @@ public final class ZcodeGuestControl implements ZcodeControl {
     return "ZCODE_VERSION=" + RUNTIME_VERSION + " ";
   }
 
-  private static String workspaceEnv() {
-    return "ZCODE_WORKSPACE=" + RUNTIME_WORKSPACE + " ";
+  /**
+   * 本机身份与工作区环境变量。
+   *
+   * <p>三个变量都由 CLI 在<b>服务启动时</b>读取，所以用户换项目目录后必须重启服务：
+   *
+   * <ul>
+   *   <li>{@code ZCODE_SERVER_ID} —— 稳定的 Android 设备标识，写进 {@code /api/server-info} 的
+   *       {@code serverId}。不设时 CLI 退回 {@code hostname()}，在 PRoot 里通常是 {@code
+   *       localhost}，多台设备无法区分且随 ROM 变化；
+   *   <li>{@code ZCODE_SERVER_NAME} —— 显示名；{@code createServerInfo} 会把它写进 {@code name}；
+   *   <li>{@code ZCODE_WORKSPACE} —— 项目目录。绝不回退到 CLI 安装目录。
+   * </ul>
+   *
+   * <p>路径里可能有空格与中文，统一用单引号包裹；设备 ID 由本类生成，只含 {@code [a-z0-9-]}。
+   */
+  private String workspaceEnv() {
+    return "ZCODE_WORKSPACE="
+        + shellQuote(ZcodeLocalHost.workspace(context))
+        + " ZCODE_SERVER_ID="
+        + shellQuote(ZcodeLocalHost.deviceId(context))
+        + " ZCODE_SERVER_NAME="
+        + shellQuote(ZcodeLocalHost.DISPLAY_NAME)
+        + " ";
+  }
+
+  /** 单引号转义：把 {@code '} 变成 {@code '\''}，其余字符原样保留。 */
+  static String shellQuote(String value) {
+    if (value == null || value.isEmpty()) return "''";
+    return "'" + value.replace("'", "'\\''") + "'";
   }
 
   @Override

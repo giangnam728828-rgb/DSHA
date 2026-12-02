@@ -173,9 +173,19 @@ class WorkspaceTest(unittest.TestCase):
 
     def test_serve_command_exports_workspace(self):
         source = CONTROL.read_text(encoding="utf8")
-        self.assertIn('"ZCODE_WORKSPACE=" + RUNTIME_WORKSPACE', source)
+        # 工作区不再写死常量：由用户选择的手机目录决定，常量只作兜底。
+        self.assertIn("ZcodeLocalHost.workspace(context)", source)
+        self.assertIn("ZCODE_WORKSPACE=", source)
+        self.assertIn("ZCODE_SERVER_ID=", source)
+        self.assertIn("ZCODE_SERVER_NAME=", source)
         serve = source[source.index("private String serveCommand") :]
         self.assertIn("workspaceEnv()", serve)
+
+    def test_shell_quote_survives_spaces_and_quotes(self):
+        source = CONTROL.read_text(encoding="utf8")
+        self.assertIn("static String shellQuote(String value)", source)
+        # 目录名可能带空格或单引号；必须做 '\'' 转义，不能直接拼进单引号里。
+        self.assertIn("value.replace(\"'\", \"'\\\\''\")", source)
 
 
 if __name__ == "__main__":

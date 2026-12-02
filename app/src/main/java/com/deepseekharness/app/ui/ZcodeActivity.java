@@ -19,6 +19,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.deepseekharness.app.util.UiText;
+import com.deepseekharness.app.zcode.ZcodeLocalHost;
 import com.deepseekharness.app.zcode.ZcodeRuntimeManager;
 import com.deepseekharness.app.zcode.ZcodeRuntimeState;
 
@@ -38,6 +39,9 @@ public final class ZcodeActivity extends Activity {
   private Button retry;
   private Button repair;
   private Button stop;
+  private Button chooseDir;
+
+  private static final int REQ_WORKSPACE = 9301;
 
   private ZcodeRuntimeManager runtime;
   private boolean opened;
@@ -157,7 +161,37 @@ public final class ZcodeActivity extends Activity {
     stopLp.topMargin = dp(4);
     root.addView(stop, stopLp);
 
+    /*
+     * 只在"工作区不可用"时出现：用户选过的手机目录被删掉、存储授权被撤销、
+     * 或目录变成只读。此时重试和修复都救不了，只有重新选目录有用。
+     */
+    chooseDir = new Button(this);
+    chooseDir.setText(UiText.choose("重新选择项目目录", "Choose project folder"));
+    chooseDir.setVisibility(View.GONE);
+    chooseDir.setOnClickListener(
+        v -> startActivityForResult(ZcodeWorkspacePickerActivity.intent(this), REQ_WORKSPACE));
+    LinearLayout.LayoutParams chooseLp = wrap();
+    chooseLp.topMargin = dp(4);
+    root.addView(chooseDir, chooseLp);
+
     return root;
+  }
+
+  @Override
+  protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+    super.onActivityResult(requestCode, resultCode, data);
+    if (requestCode != REQ_WORKSPACE) return;
+    if (resultCode != RESULT_OK || data == null) return;
+    String path = data.getStringExtra(ZcodeWorkspacePickerActivity.EXTRA_PATH);
+    if (path == null || !ZcodeLocalHost.setWorkspace(this, path)) {
+      detail.setVisibility(View.VISIBLE);
+      detail.setText(
+          UiText.choose("这个目录不能作为项目目录。", "That folder cannot be the project directory."));
+      return;
+    }
+    detail.setVisibility(View.VISIBLE);
+    detail.setText(UiText.choose("正在用新目录启动…", "Starting with the new folder…"));
+    runtime.start();
   }
 
   private void onRuntimeState(
@@ -192,6 +226,9 @@ public final class ZcodeActivity extends Activity {
             ? View.VISIBLE
             : View.GONE);
     stop.setEnabled(state != ZcodeRuntimeState.STOPPING);
+    boolean workspaceProblem =
+        stateDetail != null && stateDetail.contains("WORKSPACE_UNAVAILABLE");
+    if (chooseDir != null) chooseDir.setVisibility(workspaceProblem ? View.VISIBLE : View.GONE);
   }
 
   private String label(ZcodeRuntimeState state) {

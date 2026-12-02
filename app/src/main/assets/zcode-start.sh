@@ -44,9 +44,33 @@ say() { echo "[zcode] $*"; }
 # 工作区校验：必须存在、是目录、可写，且绝不能是 CLI 安装目录本身。
 # 失败只报原因码与路径，不打印目录内容。
 WS_REASON=""
+WS_KIND="guest"
+
+# 手机共享存储：由 DSHA 的 PRoot bind 把 /storage/emulated/0 映射到 Guest 的
+# /sdcard 与 /storage/emulated/0。未授权存储时压根不会 bind，这里必须报缺失，
+# 不能 mkdir 出一个假的空目录——那会让工作区看起来可用、实际与手机文件无关。
+is_phone_storage() {
+  case "$1" in
+    /sdcard|/sdcard/*|/storage/emulated/0|/storage/emulated/0/*|\
+    /mnt/sdcard|/mnt/sdcard/*|/storage/self/primary|/storage/self/primary/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# root 下 [ -w ] 几乎恒为真，不能作为写权限判据。真实写一个临时文件再删掉：
+# 目录只读、FUSE 拒绝、bind 断裂都会在这里暴露。
+workspace_writable() {
+  local dir="$1" probe
+  probe="$dir/.zcode-write-probe.$$"
+  ( : > "$probe" ) 2>/dev/null || return 1
+  rm -f "$probe" 2>/dev/null
+  return 0
+}
+
 resolve_workspace() {
   local ws="$WS"
   WS_REASON=""
+  WS_KIND="guest"
   case "$ws" in
     /*) ;;
     *) WS_REASON="WORKSPACE_NOT_ABSOLUTE"; return 1 ;;
@@ -54,11 +78,24 @@ resolve_workspace() {
   case "$ws" in
     "$Z"|"$Z"/*) WS_REASON="WORKSPACE_IS_INSTALL_DIR"; return 1 ;;
   esac
+  if is_phone_storage "$ws"; then
+    WS_KIND="phone"
+    # 存储根本身不作为项目目录：文件量太大，文件树与索引都会被拖垮。
+    case "$ws" in
+      /sdcard|/storage/emulated/0|/mnt/sdcard|/storage/self/primary)
+        WS_REASON="WORKSPACE_PHONE_STORAGE_ROOT"; return 1 ;;
+    esac
+    # 不建目录：手机目录必须由用户在选择器里真实选中。
+    [ -e "$ws" ] || { WS_REASON="WORKSPACE_PHONE_STORAGE_MISSING"; return 1; }
+    [ -d "$ws" ] || { WS_REASON="WORKSPACE_NOT_DIRECTORY"; return 1; }
+    workspace_writable "$ws" || { WS_REASON="WORKSPACE_NOT_WRITABLE"; return 1; }
+    return 0
+  fi
   if [ ! -d "$ws" ]; then
     mkdir -p "$ws" 2>/dev/null || { WS_REASON="WORKSPACE_CREATE_FAILED"; return 1; }
   fi
   [ -d "$ws" ] || { WS_REASON="WORKSPACE_NOT_DIRECTORY"; return 1; }
-  [ -w "$ws" ] || { WS_REASON="WORKSPACE_NOT_WRITABLE"; return 1; }
+  workspace_writable "$ws" || { WS_REASON="WORKSPACE_NOT_WRITABLE"; return 1; }
   return 0
 }
 
@@ -273,19 +310,33 @@ cmd_inspect() {
     fi
   fi
   disk=$(df -Pk "$Z" 2>/dev/null | awk 'NR==2{print $4}')
-  # 工作区只做只读判定，不创建目录：inspect 不能有副作用。
+  # 工作区只做只读判定，不创建目录、不写探针：inspect 不能有副作用。
   ws_state="ok"
+  ws_kind="guest"
   case "$WS" in /*) ;; *) ws_state="not-absolute" ;; esac
   case "$WS" in "$Z"|"$Z"/*) ws_state="install-dir" ;; esac
+  if is_phone_storage "$WS"; then
+    ws_kind="phone"
+    case "$WS" in
+      /sdcard|/storage/emulated/0|/mnt/sdcard|/storage/self/primary)
+        ws_state="phone-storage-root" ;;
+    esac
+  fi
   if [ "$ws_state" = "ok" ]; then [ -d "$WS" ] || ws_state="missing"; fi
   if [ "$ws_state" = "ok" ]; then [ -w "$WS" ] || ws_state="read-only"; fi
+  # 共享存储是否真的 bind 进来：未授权时 /sdcard 不存在或不可读。
+  shared_storage="absent"
+  if [ -d /sdcard ] && [ -r /sdcard ]; then shared_storage="mounted"; fi
   echo "ZCODE_HOME $Z"
   echo "ZCODE_NODE ${nv:-none}"
   echo "ZCODE_INSTALL $inst"
   echo "ZCODE_INSTALLED_VERSION ${have:-none}"
   echo "ZCODE_TARGET_VERSION ${want:-none}"
   echo "ZCODE_WORKSPACE $WS"
+  echo "ZCODE_WORKSPACE_KIND $ws_kind"
   echo "ZCODE_WORKSPACE_STATE $ws_state"
+  echo "ZCODE_SHARED_STORAGE $shared_storage"
+  echo "ZCODE_DEVICE_ID ${ZCODE_SERVER_ID:-none}"
   echo "ZCODE_DISK_KB ${disk:-0}"
 }
 
@@ -421,6 +472,7 @@ cmd_serve() {
   write_record "$$" || say "RECORD_FAILED $$"
   say "SERVER_LAUNCH $PORT"
   say "SERVER_WORKSPACE $WS"
+  say "SERVER_WORKSPACE_KIND $WS_KIND"
   exec node bin/zcode.mjs --web --port "$PORT" --no-open --workspace "$WS"
 }
 

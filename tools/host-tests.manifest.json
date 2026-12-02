@@ -3400,6 +3400,17 @@
       "timeoutSeconds": 30,
       "environment": {},
       "reason": "ZCode 页面诊断边界：注入脚本必须排在 mobile.js 之前、序列化 console 参数（否则 onConsoleMessage 只能拿到 [object Object]）、保留原始 console 行为、且明确不替换 WebSocket（诊断不能变成新的故障源）；原生侧落盘走 ZcodeFileLog，只收诊断前缀与 ERROR 级别，并有每秒条数与单条长度预算。纯静态断言，不运行 WebView。"
+    },
+    {
+      "path": "tools/test-zcode-local-host.py",
+      "stage": "fast",
+      "requires": [
+        "python39"
+      ],
+      "args": [],
+      "timeoutSeconds": 120,
+      "environment": {},
+      "reason": "ZCode Android 本机身份与项目目录：设备 ID 首次生成后持久复用（不是每次启动随机）、服务端 ID/名称随每个启动入口传入 CLI、工作区由用户选定的手机目录决定而不是安装目录；真实执行 zcode-start.sh 的 inspect/serve，证明 /sdcard 下的目录被识别为 phone 类工作区并原样传给 --workspace，存储根被拒绝、缺失目录报 WORKSPACE_PHONE_STORAGE_MISSING 且不会被凭空创建，guest 私有目录仍可自动创建；页面只能请求 pick-workspace，不能自带路径；选择器注册为不导出、返回 POSIX 路径而非 content URI；文案替换只发生在文本节点且跳过 script/code，mobile.js 不触碰 WebSocket 与协议字段。"
     }
   ]
 }

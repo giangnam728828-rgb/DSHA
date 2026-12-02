@@ -223,6 +223,13 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.DeepseekHarness" />
 
+        <!-- ZCode 项目目录选择器：只浏览手机存储里的真实目录，选择结果写入本机工作区。 -->
+        <activity
+            android:name=".ui.ZcodeWorkspacePickerActivity"
+            android:exported="false"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
+            android:theme="@style/Theme.DeepseekHarness" />
+
         <activity
             android:name=".ui.AdbPairActivity"
             android:exported="false"
